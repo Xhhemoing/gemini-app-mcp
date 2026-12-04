@@ -1,5 +1,6 @@
 # gemini-app-mcp
 
+[![CI](https://github.com/Xhhemoing/gemini-app-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Xhhemoing/gemini-app-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
 [![Version](https://img.shields.io/badge/Version-2.10.0-6366f1.svg)](package.json)

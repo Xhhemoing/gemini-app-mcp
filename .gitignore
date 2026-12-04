@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+*.log
+user-data/
+extension/local-config.json
+cleanup-queue.json
+sessions.json
+bridge.json
+FEEDBACK_*.md

@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Gemini App MCP Bridge</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #111827;
+      --muted: #6b7280;
+      --border: #e5e7eb;
+      --card: #f9fafb;
+      --accent: #2563eb;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --err: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111318;
+        --fg: #f3f4f6;
+        --muted: #9ca3af;
+        --border: #262b36;
+        --card: #181c24;
+        --accent: #3b82f6;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      width: 344px;
+      margin: 0;
+      padding: 14px;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--fg);
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .lang-btn {
+      padding: 2px 6px;
+      font-size: 10px;
+      border-radius: 5px;
+      color: var(--muted);
+    }
+    .pill {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .pill.ok { color: var(--ok); border-color: var(--ok); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); }
+    .pill.err { color: var(--err); border-color: var(--err); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .field {
+      margin-bottom: 8px;
+    }
+    .field:last-child { margin-bottom: 0; }
+    label {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    input[type="text"],
+    input[type="password"],
+    input[type="number"] {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 12px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .row > * { flex: 1; }
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    button {
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button:hover { opacity: 0.92; }
+    .meta {
+      font-size: 11px;
+      color: var(--muted);
+      word-break: break-all;
+      line-height: 1.45;
+    }
+    .msg {
+      font-size: 11px;
+      margin-top: 6px;
+      min-height: 15px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">Gemini App MCP Bridge</div>
+    <div class="header-right">
+      <button id="lang-btn" class="lang-btn" title="Switch language">中文</button>
+      <span id="status-pill" class="pill">Checking...</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="margin-bottom: 10px;">
+      <button id="import-btn" class="primary" data-i18n="importBtn">Import bridge.json</button>
+      <button id="auto-load-btn" data-i18n="autoLoadBtn">Load Local Config</button>
+      <input id="import-file" type="file" accept=".json,application/json" style="display: none;" />
+    </div>
+    <div class="toggle-row">
+      <span data-i18n="enableBridge">Enable Local Bridge</span>
+      <input id="enabled" type="checkbox" checked />
+    </div>
+    <div class="row field">
+      <div>
+        <label for="port" data-i18n="portLabel">Local Port (127.0.0.1)</label>
+        <input id="port" type="number" min="1024" max="65535" value="17321" />
+      </div>
+      <div>
+        <label for="auth-user" data-i18n="authUserLabel">Account Slot (/u/N, optional)</label>
+        <input id="auth-user" type="text" placeholder="Blank for default /app" />
+      </div>
+    </div>
+    <div class="field">
+      <label for="token" data-i18n="tokenLabel">Pairing Token (or paste full bridge.json)</label>
+      <input id="token" type="password" placeholder="Paste token or full JSON" autocomplete="off" />
+    </div>
+    <div class="row" style="margin-top: 8px;">
+      <button id="save-btn" data-i18n="saveBtn">Save &amp; Connect</button>
+      <button id="reconnect-btn" data-i18n="reconnectBtn">Reconnect</button>
+    </div>
+    <div id="feedback" class="msg"></div>
+  </div>
+
+  <div class="card">
+    <div id="tab-info" class="meta">Isolated background tab: none (zero-tab RPC active)</div>
+    <div class="row" style="margin-top: 8px;">
+      <button id="jump-btn" data-i18n="jumpBtn">Open Isolated Tab</button>
+      <button id="reset-btn" data-i18n="resetBtn">Reset Tab</button>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

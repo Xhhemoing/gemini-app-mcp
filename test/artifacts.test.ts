@@ -1,0 +1,207 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  detectImageFormatFromBytes,
+  prepareUploadFiles,
+  saveGeneratedImages,
+  saveReportToFile,
+  truncateMarkdown,
+  validateSafeOutputPath,
+} from "../src/core/artifacts.js";
+import { renderFullReportMarkdown } from "../src/core/markdown.js";
+import { SessionStore } from "../src/core/session-store.js";
+
+// Valid 1x1 PNG bytes
+const VALID_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+describe("artifacts & session store safety", () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    while (dirs.length > 0) {
+      const d = dirs.pop()!;
+      await fs.rm(d, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("saves reports with no-overwrite protection and enforces outputRoot and safe filenames", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-art-test-"));
+    dirs.push(root);
+
+    const report = renderFullReportMarkdown({
+      markdown: "# Report\n\nFindings here.",
+      canvas: { title: "Draft Spec", content: "const ok = true;", language: "ts" },
+      sources: [{ title: "Example", url: "https://example.com/a", domain: "example.com" }],
+    });
+    expect(report).toContain("## Canvas: Draft Spec");
+    expect(report).toContain("## Sources");
+
+    const reportPath = path.join(root, "deep-research.md");
+    const saved = await saveReportToFile(reportPath, report, { outputRoot: root });
+    expect(saved.bytes).toBeGreaterThan(20);
+
+    const preparedMd = await prepareUploadFiles([reportPath]);
+    expect(preparedMd[0].name).toBe("deep-research-md.txt");
+    expect(preparedMd[0].mimeType).toBe("text/plain");
+
+    // Refuse overwrite by default
+    await expect(saveReportToFile(reportPath, "new", { outputRoot: root })).rejects.toThrow(
+      /overwrite/i,
+    );
+
+    // Reject escaping outputRoot
+    const outside = path.resolve(root, "..", "escape.md");
+    await expect(saveReportToFile(outside, "nope", { outputRoot: root })).rejects.toThrow(
+      /escapes/i,
+    );
+
+    // Reject Windows reserved device names & ADS
+    expect(() => validateSafeOutputPath(path.join(root, "CON.md"))).toThrow(/unsafe/i);
+    expect(() => validateSafeOutputPath(path.join(root, "report.md:stream"))).toThrow(/unsafe/i);
+  });
+
+  it("validates image magic bytes and MIME consistency before saving", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-img-test-"));
+    dirs.push(root);
+
+    expect(detectImageFormatFromBytes(Buffer.from(VALID_PNG_BASE64, "base64"))).toEqual({
+      mimeType: "image/png",
+      ext: ".png",
+    });
+    expect(detectImageFormatFromBytes(Buffer.from("not an image at all"))).toBeNull();
+
+    const res = await saveGeneratedImages(
+      [
+        {
+          url: "https://example.com/ok.png",
+          width: 512,
+          height: 512,
+          mimeType: "image/png",
+          base64: VALID_PNG_BASE64,
+        },
+        {
+          url: "https://example.com/spoof.jpg",
+          width: 512,
+          height: 512,
+          mimeType: "image/jpeg",
+          base64: VALID_PNG_BASE64, // PNG bytes claiming JPEG
+        },
+        {
+          url: "https://example.com/corrupt.png",
+          width: 512,
+          height: 512,
+          mimeType: "image/png",
+          base64: Buffer.from("plain text fake png").toString("base64"),
+        },
+      ],
+      path.join(root, "images"),
+      "job_abc123",
+      { outputRoot: root },
+    );
+
+    expect(res.saved).toHaveLength(1);
+    expect(res.saved[0].path.endsWith("job_abc123-1.png")).toBe(true);
+    expect(res.failed).toHaveLength(2);
+    expect(res.failed[0].reason).toContain("mime_mismatch");
+    expect(res.failed[1].reason).toContain("invalid_or_unsupported_image_magic_bytes");
+
+    const diskBytes = await fs.readFile(res.saved[0].path);
+    expect(diskBytes.equals(Buffer.from(VALID_PNG_BASE64, "base64"))).toBe(true);
+  });
+
+  it("truncates long responses cleanly and persists SessionStore records", async () => {
+    const truncated = truncateMarkdown("a".repeat(500), 100);
+    expect(truncated.truncated).toBe(true);
+    expect(truncated.totalChars).toBe(500);
+    expect(truncated.text).toContain("truncated 400 chars");
+
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-sess-test-"));
+    dirs.push(root);
+    const storePath = path.join(root, "sessions.json");
+
+    const store1 = new SessionStore(storePath);
+    await store1.upsert({
+      sessionKey: "arch-review",
+      conversationId: "conv_9001",
+      url: "https://gemini.google.com/app/conv_9001",
+      title: "Architecture Review",
+      lastModel: "Gemini 4 Pro",
+      lastFeature: "deep_research",
+    });
+
+    const store2 = new SessionStore(storePath);
+    const loaded = await store2.get("arch-review");
+    expect(loaded?.conversationId).toBe("conv_9001");
+    expect(loaded?.lastFeature).toBe("deep_research");
+
+    // Cross-instance merge + rpcCursor persistence
+    await store2.upsert({
+      sessionKey: "second-topic",
+      conversationId: "conv_9002",
+      url: "https://gemini.google.com/app/conv_9002",
+      title: "Second",
+      lastModel: "4 Neon",
+      lastFeature: "default",
+      rpcCursor: { rid: "r_1", rcid: "rc_1", updatedAt: new Date().toISOString() },
+    });
+    const reloaded = await store1.get("second-topic");
+    expect(reloaded?.rpcCursor?.rid).toBe("r_1");
+    expect(await store2.delete("arch-review")).toBe(true);
+    expect(await store2.delete("second-topic")).toBe(true);
+    expect(await store2.list()).toHaveLength(0);
+
+    // Fence-safe markdown truncation closes open code blocks cleanly
+    const fenced = "Intro\n```ts\n" + "const x = 1;\n".repeat(40) + "```";
+    const cut = truncateMarkdown(fenced, 80);
+    expect(cut.truncated).toBe(true);
+    expect(cut.text).toContain("\n```\n\n...[truncated");
+  });
+
+  it("auto-packs directory paths into a safe text bundle while filtering secrets and noise dirs", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-pack-test-"));
+    dirs.push(root);
+
+    await fs.mkdir(path.join(root, "src"), { recursive: true });
+    await fs.mkdir(path.join(root, "node_modules", "pkg"), { recursive: true });
+    await fs.writeFile(path.join(root, "src", "app.ts"), "export const answer = 42;\n", "utf8");
+    await fs.writeFile(path.join(root, ".env"), "API_KEY=super_secret_should_not_upload\n", "utf8");
+    await fs.writeFile(path.join(root, "private.key"), "PRIVATE KEY\n", "utf8");
+    await fs.writeFile(path.join(root, "node_modules", "pkg", "index.js"), "ignored\n", "utf8");
+
+    const prepared = await prepareUploadFiles([root]);
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0].name.endsWith("-bundle.txt")).toBe(true);
+    expect(prepared[0].mimeType).toBe("text/plain");
+    const decoded = Buffer.from(prepared[0].base64, "base64").toString("utf8");
+    expect(decoded).toContain("src/app.ts");
+    expect(decoded).toContain("export const answer = 42;");
+    expect(decoded).not.toContain("super_secret_should_not_upload");
+    expect(decoded).not.toContain("PRIVATE KEY");
+    expect(decoded).not.toContain("node_modules");
+  });
+
+  it("blocks explicit sensitive single-file uploads (.env, bridge.json, *.pem)", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-secret-test-"));
+    dirs.push(root);
+
+    const envFile = path.join(root, ".env");
+    const envrcFile = path.join(root, ".envrc");
+    const npmrcFile = path.join(root, ".npmrc");
+    const bridgeFile = path.join(root, "bridge.json");
+    const pemFile = path.join(root, "cert.pem");
+    await fs.writeFile(envFile, "SECRET=1\n", "utf8");
+    await fs.writeFile(envrcFile, "export TOKEN=1\n", "utf8");
+    await fs.writeFile(npmrcFile, "//registry.npmjs.org/:_authToken=secret\n", "utf8");
+    await fs.writeFile(bridgeFile, "{\"token\":\"abc\"}\n", "utf8");
+    await fs.writeFile(pemFile, "-----BEGIN KEY-----\n", "utf8");
+
+    await expect(prepareUploadFiles([envFile])).rejects.toThrow(/Blocked sensitive file upload/i);
+    await expect(prepareUploadFiles([envrcFile])).rejects.toThrow(/Blocked sensitive file upload/i);
+    await expect(prepareUploadFiles([npmrcFile])).rejects.toThrow(/Blocked sensitive file upload/i);
+    await expect(prepareUploadFiles([bridgeFile])).rejects.toThrow(/Blocked sensitive file upload/i);
+    await expect(prepareUploadFiles([pemFile])).rejects.toThrow(/Blocked sensitive file upload/i);
+  });
+});

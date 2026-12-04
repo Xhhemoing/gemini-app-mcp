@@ -1,0 +1,72 @@
+{
+  "name": "gemini-app-mcp",
+  "version": "2.10.0",
+  "description": "Zero-tab MCP server for Gemini Web App via a minimal-permission Chrome MV3 extension bridge (with Playwright/CDP fallback).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Xhhemoing/gemini-app-mcp.git"
+  },
+  "homepage": "https://github.com/Xhhemoing/gemini-app-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/Xhhemoing/gemini-app-mcp/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "gemini-app-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "extension",
+    "!extension/local-config.json",
+    "scripts/setup.mjs",
+    "README.md",
+    "README.zh-CN.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "gemini",
+    "gemini-app",
+    "chrome-extension",
+    "ai-agent",
+    "notebooklm",
+    "deep-research"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "check": "node scripts/check-guardrails.mjs",
+    "dev": "tsc --watch",
+    "reload": "tsc && node scripts/dev-reload.mjs",
+    "setup": "node scripts/setup.mjs",
+    "smoke": "node scripts/live-test.mjs --background",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "test:fast": "node scripts/check-guardrails.mjs && tsc --noEmit && vitest run test/extension-background.test.ts test/gemini4-ui.test.ts test/extractor.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "turndown": "^7.2.0",
+    "turndown-plugin-gfm": "^1.0.2",
+    "ws": "^8.23.1",
+    "zod": "^3.24.2"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.52.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/turndown": "^5.0.5",
+    "@types/ws": "^8.18.2",
+    "playwright": "^1.52.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.3"
+  }
+}

@@ -1,0 +1,232 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import { ExtensionBridgeServer } from "../src/extension/bridge.js";
+import { createLogger } from "../src/logger.js";
+
+function hmacHex(secret: string, msg: string): string {
+  return crypto.createHmac("sha256", secret).update(msg, "utf8").digest("hex");
+}
+
+async function connectAuthenticatedClient(
+  port: number,
+  token: string,
+  origin: string,
+): Promise<WebSocket> {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/gemini-mcp`, {
+    headers: { Origin: origin },
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    let serverNonce = "";
+    let clientNonce = "";
+
+    ws.once("error", reject);
+    ws.once("close", (code, reason) => {
+      reject(new Error(`Closed before auth_ok: ${code} ${reason.toString()}`));
+    });
+    ws.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+      if (msg.type === "challenge" && typeof msg.serverNonce === "string") {
+        serverNonce = msg.serverNonce;
+        clientNonce = crypto.randomBytes(24).toString("hex");
+        ws.send(
+          JSON.stringify({
+            type: "auth",
+            clientNonce,
+            proof: hmacHex(token, `client-auth:${serverNonce}:${clientNonce}`),
+            extensionVersion: "2.0.0",
+          }),
+        );
+      } else if (msg.type === "auth_ok" && typeof msg.proof === "string") {
+        const expected = hmacHex(token, `server-auth:${serverNonce}:${clientNonce}`);
+        if (msg.proof !== expected) {
+          reject(new Error("Invalid server proof"));
+          return;
+        }
+        resolve();
+      }
+    });
+  });
+
+  return ws;
+}
+
+describe("ExtensionBridgeServer security & lifecycle", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!;
+      await fn().catch(() => {});
+    }
+  });
+
+  it("enforces Origin/path checks, mutual HMAC auth, single client, RPC roundtrip, and disconnect cleanup", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-bridge-test-"));
+    cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }));
+
+    const token = crypto.randomBytes(32).toString("hex");
+    const extOrigin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const bridge = new ExtensionBridgeServer(
+      {
+        port: 0,
+        token,
+        extensionId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        bridgeConfigPath: path.join(tempDir, "bridge.json"),
+        heartbeatIntervalMs: 500,
+        heartbeatTimeoutMs: 1_500,
+        authTimeoutMs: 500,
+      },
+      createLogger(false),
+    );
+    await bridge.start((req, res) => res.writeHead(200).end(req.method));
+    cleanups.push(() => bridge.stop());
+
+    const endpoint = `http://127.0.0.1:${bridge.port}/mcp`;
+    const headers = { Authorization: `Bearer ${token}` };
+    const get = await fetch(endpoint, { headers });
+    expect(get.status).toBe(405);
+    expect(get.headers.get("allow")).toBe("POST, DELETE");
+    expect((await fetch(endpoint, { method: "DELETE" })).status).toBe(401);
+    expect((await fetch(endpoint, {
+      method: "DELETE", headers: { ...headers, Origin: "https://evil.example.com" },
+    })).status).toBe(403);
+    const deleted = await fetch(endpoint, { method: "DELETE", headers });
+    expect(deleted.status).toBe(204);
+    expect(await deleted.text()).toBe("");
+    const posted = await fetch(endpoint, { method: "POST", headers });
+    expect(posted.status).toBe(200);
+    expect(await posted.text()).toBe("POST");
+
+    // 1. Reject arbitrary web Origin (CSWSH protection)
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const badWs = new WebSocket(`ws://127.0.0.1:${bridge.port}/gemini-mcp`, {
+          headers: { Origin: "https://evil.example.com" },
+        });
+        badWs.once("open", () => resolve());
+        badWs.once("error", reject);
+      }),
+    ).rejects.toThrow(/403/);
+
+    // 2. Reject wrong path (e.g. token in query string)
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const badPath = new WebSocket(`ws://127.0.0.1:${bridge.port}/gemini-mcp?token=${token}`, {
+          headers: { Origin: extOrigin },
+        });
+        badPath.once("open", () => resolve());
+        badPath.once("error", reject);
+      }),
+    ).rejects.toThrow(/403/);
+
+    // 3a. Reject non-object JSON envelopes (e.g. null) cleanly with 4002 without crashing
+    const nullEnvelopeCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/gemini-mcp`, {
+        headers: { Origin: extOrigin },
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as { type: string };
+        if (msg.type === "challenge") {
+          ws.send("null");
+        }
+      });
+      ws.once("close", (code) => resolve(code));
+    });
+    expect(nullEnvelopeCode).toBe(4002);
+
+    // 3b. Reject wrong HMAC proof
+    const badProofCode = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${bridge.port}/gemini-mcp`, {
+        headers: { Origin: extOrigin },
+      });
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString("utf8")) as { type: string };
+        if (msg.type === "challenge") {
+          ws.send(
+            JSON.stringify({
+              type: "auth",
+              clientNonce: "0123456789abcdef0123456789abcdef",
+              proof: "deadbeef",
+            }),
+          );
+        }
+      });
+      ws.once("close", (code) => resolve(code));
+    });
+    expect(badProofCode).toBe(4003);
+
+    // 4. Valid mutual HMAC auth succeeds
+    const client1 = await connectAuthenticatedClient(bridge.port, token, extOrigin);
+    cleanups.push(async () => client1.close());
+    expect(bridge.isClientConnected()).toBe(true);
+    expect(bridge.extensionVersion).toBe("2.0.0");
+
+    // 5. Reject duplicate authenticated client with code 4009
+    await expect(connectAuthenticatedClient(bridge.port, token, extOrigin)).rejects.toThrow(
+      /4009/,
+    );
+
+    // 6. RPC roundtrip + heartbeat pong
+    client1.on("message", (raw) => {
+      const msg = JSON.parse(raw.toString("utf8")) as {
+        type: string;
+        id?: string;
+        method?: string;
+        params?: { x?: number };
+      };
+      if (msg.type === "ping") {
+        client1.send(JSON.stringify({ type: "pong" }));
+      } else if (msg.type === "rpc" && msg.method === "echo") {
+        client1.send(
+          JSON.stringify({
+            type: "rpc_result",
+            id: msg.id,
+            ok: true,
+            result: { doubled: (msg.params?.x ?? 0) * 2 },
+          }),
+        );
+      }
+    });
+
+    const rpcRes = await bridge.callRpc<{ doubled: number }>("echo", { x: 21 });
+    expect(rpcRes.doubled).toBe(42);
+
+    // 7. Disconnect rejects pending RPC cleanly without replay
+    const inflight = bridge.callRpc("never_answers", {}, 5_000);
+    client1.close();
+    await expect(inflight).rejects.toThrow(/disconnected/i);
+    expect(bridge.isClientConnected()).toBe(false);
+  });
+
+  it("closes silent client on heartbeat timeout (4008)", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-hb-test-"));
+    cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }));
+
+    const token = crypto.randomBytes(32).toString("hex");
+    const extOrigin = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const bridge = new ExtensionBridgeServer(
+      {
+        port: 0,
+        token,
+        extensionId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        bridgeConfigPath: path.join(tempDir, "bridge.json"),
+        heartbeatIntervalMs: 120,
+        heartbeatTimeoutMs: 320,
+      },
+      createLogger(false),
+    );
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+
+    const ws = await connectAuthenticatedClient(bridge.port, token, extOrigin);
+    const closedCode = await new Promise<number>((resolve) => {
+      ws.once("close", (code) => resolve(code));
+    });
+    expect(closedCode).toBe(4008);
+  });
+});

@@ -1,0 +1,270 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { validateSafeOutputPath } from "../core/artifacts.js";
+import type { JobManager } from "../core/job-manager.js";
+import type { GeminiDriver } from "../drivers/types.js";
+import { errorToolResult, okToolResult } from "./helpers.js";
+
+const STATUS_INPUT = {
+  ensureOpen: z
+    .boolean()
+    .default(false)
+    .describe("Open Gemini tab if disconnected (default false for zero-tab health checks)."),
+  bringToFront: z
+    .boolean()
+    .default(false)
+    .describe("Keep false during normal work (true steals focus)."),
+  includeUsage: z
+    .boolean()
+    .default(false)
+    .describe("Include zero-tab 5h/7d usage quota (30s cache)."),
+};
+
+const USAGE_INPUT = {
+  authUser: z
+    .string()
+    .regex(/^\d+$/)
+    .optional()
+    .describe("Google multi-account slot index."),
+  forceRefresh: z
+    .boolean()
+    .default(false)
+    .describe("Bypass 30s cache."),
+};
+
+const WAIT_FOR_READY_INPUT = {
+  timeoutMs: z
+    .number()
+    .int()
+    .min(1_000)
+    .max(300_000)
+    .default(120_000)
+    .describe("Max wait ms for ready."),
+};
+
+const SCREENSHOT_INPUT = {
+  outputPath: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Optional new local .png path."),
+  fullPage: z
+    .boolean()
+    .default(false)
+    .describe("Full scrollable page (Playwright)."),
+  includeImage: z
+    .boolean()
+    .default(true)
+    .describe("Return PNG inline."),
+  bringToFront: z
+    .boolean()
+    .default(false)
+    .describe("Activate tab first if needed."),
+};
+
+export function registerStatusTools(
+  server: McpServer,
+  driver: GeminiDriver,
+  jobManager: JobManager,
+): void {
+  server.registerTool(
+    "gemini_status",
+    {
+      title: "Gemini App Status",
+      description: "Inspect extension/tab connection, auth/verification state, active jobs, and optional usage quota.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: STATUS_INPUT,
+    },
+    async ({ ensureOpen, bringToFront, includeUsage }) => {
+      try {
+        const session = await driver.inspectSession({ ensureOpen, bringToFront });
+        const activeJobId = jobManager.getActiveJobId();
+        const activeDomJobIds = jobManager.getActiveDomJobIds();
+        const activeFastJobIds = jobManager.getActiveFastJobIds();
+        const { activeJobs, recentJobs } = jobManager.getJobSummaries();
+        const usage =
+          includeUsage && driver.getUsage
+            ? await driver.getUsage().catch((err) => ({
+                ok: false,
+                windows: [],
+                fetchedAt: Date.now(),
+                error: err instanceof Error ? err.message : String(err),
+              }))
+            : undefined;
+        const cleanup = await jobManager.getCleanupDiagnostics();
+        return okToolResult({
+          ok:
+            session.status === "ready" ||
+            session.status === "generating" ||
+            session.status === "awaiting_research_plan" ||
+            (!ensureOpen &&
+              session.status === "disconnected" &&
+              Boolean(driver.getDiagnostics().extensionConnected)),
+          ...(activeJobId ? { activeJobId } : {}),
+          ...(activeDomJobIds.length > 0 ? { activeDomJobIds } : {}),
+          ...(activeFastJobIds.length > 0 ? { activeFastJobIds } : {}),
+          ...(activeJobs.length > 0 ? { activeJobs } : {}),
+          ...(recentJobs.length > 0 ? { recentJobs } : {}),
+          diagnostics: driver.getDiagnostics(),
+          cleanup,
+          session,
+          ...(usage ? { usage } : {}),
+        });
+      } catch (err) {
+        return errorToolResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "gemini_usage",
+    {
+      title: "Gemini Web Usage & Quota",
+      description:
+        "Inspect live Gemini Web subscription tier, 5-hour window, and 7-day usage quota directly from the extension Service Worker without opening any browser tab (30s cache, 10m failure backoff).",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: USAGE_INPUT,
+    },
+    async ({ authUser, forceRefresh }) => {
+      try {
+        if (!driver.getUsage) {
+          return okToolResult({
+            ok: false,
+            windows: [],
+            fetchedAt: Date.now(),
+            error: `Live usage query is only supported in Chrome extension mode (current driver: ${driver.connectionMode}).`,
+          });
+        }
+        const usage = await driver.getUsage({ authUser, forceRefresh });
+        return okToolResult({ ...usage });
+      } catch (err) {
+        return errorToolResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "gemini_wait_for_ready",
+    {
+      title: "Wait For Gemini Ready",
+      description:
+        "Passively polls the Gemini App page (zero clicks or keystrokes) until it reaches 'ready' state—for example after the user manually completes Google Sign-in, 2FA, or CAPTCHA, or after an active generation completes.",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+      inputSchema: WAIT_FOR_READY_INPUT,
+    },
+    async ({ timeoutMs }) => {
+      try {
+        const deadline = Date.now() + timeoutMs;
+        let session = await driver.inspectSession({ ensureOpen: true, bringToFront: false });
+
+        while (session.status !== "ready" && Date.now() < deadline) {
+          if (session.status === "disconnected" && driver.connectionMode !== "extension") {
+            return okToolResult({ ok: false, timedOut: false, session });
+          }
+          const remaining = deadline - Date.now();
+          await new Promise((r) => setTimeout(r, Math.min(500, Math.max(50, remaining))));
+          session = await driver.inspectSession({
+            ensureOpen: session.status === "disconnected",
+            bringToFront: false,
+          });
+        }
+
+        return okToolResult({
+          ok: session.status === "ready",
+          timedOut: session.status !== "ready",
+          session,
+        });
+      } catch (err) {
+        return errorToolResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "gemini_screenshot",
+    {
+      title: "Capture Gemini App Screenshot",
+      description:
+        "Playwright/CDP mode only: capture a PNG screenshot of the Gemini App page (intentionally disabled in Chrome extension mode to guarantee personal tab privacy; do not call in extension mode).",
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      inputSchema: SCREENSHOT_INPUT,
+    },
+    async ({ outputPath, fullPage, includeImage, bringToFront }) => {
+      try {
+        let savedPath: string | undefined;
+        if (outputPath) {
+          savedPath = validateSafeOutputPath(outputPath, {
+            outputRoot: driver.config.outputRoot,
+            allowedExtensions: [".png"],
+          });
+        }
+
+        const session = await driver.inspectSession({
+          ensureOpen: true,
+          bringToFront,
+        });
+        const buffer = await driver.captureScreenshot({
+          fullPage,
+          activateIfNeeded: bringToFront,
+        });
+
+        if (savedPath) {
+          await fs.mkdir(path.dirname(savedPath), { recursive: true });
+          try {
+            await fs.writeFile(savedPath, buffer, { flag: "wx" });
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+              return errorToolResult(
+                `Refusing to overwrite existing file at "${savedPath}". Choose a new .png path.`,
+              );
+            }
+            throw err;
+          }
+        }
+
+        const extraBlocks = includeImage
+          ? [
+              {
+                type: "image" as const,
+                mimeType: "image/png",
+                data: buffer.toString("base64"),
+              },
+            ]
+          : [];
+
+        return okToolResult(
+          {
+            ok: true,
+            bytes: buffer.byteLength,
+            ...(savedPath ? { savedPath } : {}),
+            session,
+          },
+          extraBlocks,
+        );
+      } catch (err) {
+        return errorToolResult(err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+}

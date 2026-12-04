@@ -1,0 +1,764 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncMutex } from "../browser/session-manager.js";
+import { resolveModelQueryCandidates } from "../dom/models.js";
+import { normalizeConversationTarget } from "../dom/sidebar.js";
+import { ExtensionBridgeServer } from "../extension/bridge.js";
+import type { Logger } from "../logger.js";
+import type {
+  AppConfig,
+  ConnectionMode,
+  ConversationSummary,
+  GemSummary,
+  GeminiFeature,
+  ModelOption,
+  PreparedUploadFile,
+  RawDomResponseExtraction,
+  SessionSnapshot,
+  StreamProbe,
+  UsageSnapshot,
+} from "../types.js";
+import type {
+  DeleteConversationsResult,
+  FastGenerateParams,
+  FastGenerateResult,
+  FastGetConversationResult,
+  GeminiDriver,
+  GeminiNotebookSummary,
+  GeminiScheduledTask,
+  ManageTaskParams,
+  RawConversationTurn,
+  SubmitPromptResult,
+} from "./types.js";
+
+function isExtensionVersionAtLeast(
+  raw: string | null | undefined,
+  major: number,
+  minor: number,
+  patch: number,
+): boolean {
+  if (!raw) return false;
+  const parts = raw.trim().split(".").map((n) => Number.parseInt(n, 10));
+  if (parts.length < 2 || parts.some((n) => !Number.isFinite(n))) return false;
+  const [a, b, c = 0] = parts;
+  if (a !== major) return a > major;
+  if (b !== minor) return b > minor;
+  return c >= patch;
+}
+
+function withAuthUserUrl(appUrl: string, authUser?: string): string {
+  if (!authUser) return appUrl;
+  try {
+    const parsed = new URL(appUrl);
+    if (parsed.hostname.toLowerCase() === "gemini.google.com") {
+      return `https://gemini.google.com/u/${encodeURIComponent(authUser)}/app`;
+    }
+    return appUrl;
+  } catch {
+    return appUrl;
+  }
+}
+
+export class ExtensionDriver implements GeminiDriver {
+  readonly connectionMode: ConnectionMode = "extension";
+  private readonly domMutex = new AsyncMutex();
+  private readonly slotMutexes = new Map<string, AsyncMutex>();
+  private readonly tabSlotStore = new AsyncLocalStorage<string>();
+  private readonly bridge: ExtensionBridgeServer;
+
+  constructor(
+    public readonly config: AppConfig,
+    private readonly logger: Logger,
+    bridgeOverride?: ExtensionBridgeServer,
+  ) {
+    this.bridge =
+      bridgeOverride ??
+      new ExtensionBridgeServer(
+        {
+          port: config.extensionPort,
+          token: config.extensionToken,
+          extensionId: config.extensionId,
+          allowedTestOrigin: config.extensionAllowedTestOrigin,
+          bridgeConfigPath: config.bridgeConfigPath,
+        },
+        logger,
+      );
+  }
+
+  getBridge(): ExtensionBridgeServer {
+    return this.bridge;
+  }
+
+  supportsTabSlots(): boolean {
+    return isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 2, 0);
+  }
+
+  runInTabSlot<T>(slot: string, fn: () => Promise<T>): Promise<T> {
+    if (!slot || slot === "default") return fn();
+    return this.tabSlotStore.run(slot, fn);
+  }
+
+  releaseTabSlotMutex(slot: string): void {
+    this.slotMutexes.delete(slot);
+  }
+
+  async closeTabSlot(slot: string): Promise<void> {
+    this.slotMutexes.delete(slot);
+    if (!this.bridge.isClientConnected()) return;
+    await this.bridge.callRpc("close_managed_tab", { tabSlot: slot }, 6_000).catch(() => {});
+  }
+
+  private currentTabSlot(): string | undefined {
+    const slot = this.tabSlotStore.getStore();
+    return slot && slot !== "default" ? slot : undefined;
+  }
+
+  private callSlotRpc<T>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs?: number,
+  ): Promise<T> {
+    const slot = this.currentTabSlot();
+    const payload = slot ? { ...params, tabSlot: slot } : params;
+    return this.bridge.callRpc<T>(method, payload, timeoutMs);
+  }
+
+  async start(): Promise<void> {
+    await this.bridge.start();
+  }
+
+  isConnected(): boolean {
+    return this.bridge.isClientConnected();
+  }
+
+  async withDomLock<T>(fn: () => Promise<T>): Promise<T> {
+    const slot = this.currentTabSlot();
+    if (!slot) return this.domMutex.runExclusive(fn);
+    let mutex = this.slotMutexes.get(slot);
+    if (!mutex) {
+      mutex = new AsyncMutex();
+      this.slotMutexes.set(slot, mutex);
+    }
+    return mutex.runExclusive(fn);
+  }
+
+  async ensureReady(opts?: {
+    navigateIfNeeded?: boolean;
+    bringToFront?: boolean;
+    authUser?: string;
+    forceReload?: boolean;
+  }): Promise<void> {
+    await this.callSlotRpc(
+      "ensure_ready",
+      {
+        navigateIfNeeded: opts?.navigateIfNeeded !== false,
+        bringToFront: Boolean(opts?.bringToFront),
+        authUser: opts?.authUser ?? this.config.authUser,
+        forceReload: Boolean(opts?.forceReload),
+      },
+      18_000,
+    );
+  }
+
+  async inspectSession(opts?: {
+    ensureOpen?: boolean;
+    bringToFront?: boolean;
+  }): Promise<SessionSnapshot> {
+    if (!this.bridge.isClientConnected()) {
+      return {
+        status: "disconnected",
+        url: "",
+        conversationId: null,
+        title: null,
+        currentModel: null,
+        connectionMode: "extension",
+        actionRequired:
+          `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp (Google Chrome may be closed). ` +
+          `Ensure Google Chrome is open so the extension auto-connects silently in the background; if newly installed, load extension/ in chrome://extensions.`,
+      };
+    }
+
+    try {
+      if (opts?.ensureOpen) {
+        await this.ensureReady({
+          navigateIfNeeded: true,
+          bringToFront: Boolean(opts.bringToFront),
+        });
+      } else if (opts?.bringToFront) {
+        await this.ensureReady({ navigateIfNeeded: false, bringToFront: true });
+      }
+
+      const snap = await this.callSlotRpc<SessionSnapshot>("inspect_session", {}, 8_000);
+      return { ...snap, connectionMode: "extension" };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        status: "error",
+        url: "",
+        conversationId: null,
+        title: null,
+        currentModel: null,
+        connectionMode: "extension",
+        actionRequired:
+          "Gemini web frontend failed to finish loading or stopped responding in the background tab.",
+        errorDetail: detail,
+      };
+    }
+  }
+
+  async startNewChat(opts?: {
+    temporary?: boolean;
+    authUser?: string;
+  }): Promise<{ temporaryActive: boolean; gateSnapshot?: SessionSnapshot }> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{
+        temporaryActive?: boolean;
+        gateSnapshot?: SessionSnapshot;
+      }>("start_new_chat", {
+        temporary: Boolean(opts?.temporary),
+        authUser: opts?.authUser ?? this.config.authUser,
+      });
+      return {
+        temporaryActive: Boolean(res.temporaryActive),
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async openConversation(
+    idOrUrl: string,
+    opts?: { authUser?: string },
+  ): Promise<{ id: string; gateSnapshot?: SessionSnapshot }> {
+    return this.withDomLock(async () => {
+      const baseUrl = withAuthUserUrl(this.config.appUrl, opts?.authUser ?? this.config.authUser);
+      const target = normalizeConversationTarget(idOrUrl, baseUrl);
+      const res = await this.callSlotRpc<{
+        id?: string;
+        gateSnapshot?: SessionSnapshot;
+      }>(
+        "open_conversation",
+        {
+          id: target.id,
+          url: target.url,
+          authUser: opts?.authUser ?? this.config.authUser,
+        },
+        45_000,
+      );
+      return {
+        id: res.id ?? target.id,
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async listConversations(opts: {
+    limit: number;
+    query?: string;
+  }): Promise<{ conversations: ConversationSummary[]; gateSnapshot?: SessionSnapshot }> {
+    if (
+      this.config.appUrl.startsWith("https://gemini.google.com") &&
+      isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 4, 0)
+    ) {
+      try {
+        const fastList = await this.bridge.callRpc<ConversationSummary[]>(
+          "fast_list_conversations",
+          { limit: opts.limit, query: opts.query, authUser: this.config.authUser },
+          16_000,
+        );
+        if (Array.isArray(fastList)) {
+          return { conversations: fastList };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("NEEDS_LOGIN:")) {
+          return {
+            conversations: [],
+            gateSnapshot: {
+              status: "needs_login",
+              url: this.config.appUrl,
+              conversationId: null,
+              title: null,
+              currentModel: null,
+              connectionMode: "extension",
+              actionRequired: "Google session is not signed in or expired in Chrome.",
+            },
+          };
+        }
+        // Fall back to DOM sidebar listing
+      }
+    }
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<
+        ConversationSummary[] | { gateSnapshot: SessionSnapshot }
+      >("list_conversations", { limit: opts.limit, query: opts.query });
+      if (!Array.isArray(res) && res && "gateSnapshot" in res) {
+        return { conversations: [], gateSnapshot: res.gateSnapshot };
+      }
+      return { conversations: Array.isArray(res) ? res : [] };
+    });
+  }
+
+  async listModels(): Promise<{
+    currentModel: string | null;
+    models: ModelOption[];
+    gateSnapshot?: SessionSnapshot;
+  }> {
+    if (
+      this.config.appUrl.startsWith("https://gemini.google.com") &&
+      isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 4, 0)
+    ) {
+      try {
+        const fastRes = await this.bridge.callRpc<{
+          currentModel?: string | null;
+          models?: ModelOption[];
+        }>("fast_list_models", { authUser: this.config.authUser }, 16_000);
+        if (Array.isArray(fastRes?.models) && fastRes.models.length > 0) {
+          return {
+            currentModel: fastRes.currentModel ?? null,
+            models: fastRes.models,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("NEEDS_LOGIN:")) {
+          return {
+            currentModel: null,
+            models: [],
+            gateSnapshot: {
+              status: "needs_login",
+              url: this.config.appUrl,
+              conversationId: null,
+              title: null,
+              currentModel: null,
+              connectionMode: "extension",
+              actionRequired: "Google session is not signed in or expired in Chrome.",
+            },
+          };
+        }
+        // Fall back to DOM model switcher
+      }
+    }
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{
+        currentModel?: string | null;
+        models?: ModelOption[];
+        gateSnapshot?: SessionSnapshot;
+      }>("list_models");
+      return {
+        currentModel: res.currentModel ?? null,
+        models: res.models ?? [],
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async selectModel(model: string): Promise<{
+    previousModel: string | null;
+    selectedModel: string;
+    gateSnapshot?: SessionSnapshot;
+  }> {
+    return this.withDomLock(async () => {
+      try {
+        const res = await this.callSlotRpc<{
+          previousModel?: string | null;
+          selectedModel?: string;
+          gateSnapshot?: SessionSnapshot;
+        }>("select_model", { model });
+        return {
+          previousModel: res.previousModel ?? null,
+          selectedModel: res.selectedModel ?? model,
+          ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("did not confirm the selection")) {
+          const check = await this.callSlotRpc<{
+            currentModel?: string | null;
+            models?: ModelOption[];
+          }>("list_models");
+          const candidates = resolveModelQueryCandidates(model);
+          const active = (check.models ?? []).find((m) => {
+            if (!m.selected) return false;
+            const hay = `${m.label} ${m.description ?? ""}`.toLowerCase();
+            return candidates.some((c) => hay.includes(c));
+          });
+          if (active) {
+            return { previousModel: null, selectedModel: active.label };
+          }
+        }
+        throw err;
+      }
+    });
+  }
+
+  async setFeature(feature: GeminiFeature): Promise<{ gateSnapshot?: SessionSnapshot }> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{ gateSnapshot?: SessionSnapshot }>("set_feature", {
+        feature,
+      });
+      return res?.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {};
+    });
+  }
+
+  async uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }> {
+    if (files.length === 0) return {};
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{ gateSnapshot?: SessionSnapshot }>(
+        "upload_files",
+        {
+          files: files.map((f) => ({
+            name: f.name,
+            mimeType: f.mimeType,
+            base64: f.base64,
+          })),
+        },
+        60_000,
+      );
+      return res?.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {};
+    });
+  }
+
+  async submitPrompt(prompt: string): Promise<SubmitPromptResult> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<SubmitPromptResult>("submit_prompt", { prompt });
+      return {
+        prevUserCount: res.prevUserCount ?? 0,
+        prevResponseCount: res.prevResponseCount ?? 0,
+        prevLastResponseHtmlLength: res.prevLastResponseHtmlLength ?? 0,
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async confirmResearchPlan(): Promise<{ confirmed: boolean; gateSnapshot?: SessionSnapshot }> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{
+        confirmed?: boolean;
+        gateSnapshot?: SessionSnapshot;
+      }>("confirm_research_plan");
+      return {
+        confirmed: Boolean(res.confirmed),
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async stopGeneration(): Promise<{ stopped: boolean; gateSnapshot?: SessionSnapshot }> {
+    return this.withDomLock(async () => {
+      const res = await this.callSlotRpc<{
+        stopped?: boolean;
+        gateSnapshot?: SessionSnapshot;
+      }>("stop_generation");
+      return {
+        stopped: Boolean(res.stopped),
+        ...(res.gateSnapshot ? { gateSnapshot: res.gateSnapshot } : {}),
+      };
+    });
+  }
+
+  async probeStream(): Promise<StreamProbe> {
+    return this.callSlotRpc<StreamProbe>("probe_stream", {}, 10_000);
+  }
+
+  async pollTurnState(): Promise<{ session: SessionSnapshot; probe?: StreamProbe }> {
+    if (!this.bridge.isClientConnected()) return { session: await this.inspectSession() };
+    try {
+      const state = await this.callSlotRpc<{ session: SessionSnapshot; probe?: StreamProbe }>(
+        "poll_turn_state", {}, 8_000,
+      );
+      return { ...state, session: { ...state.session, connectionMode: this.connectionMode } };
+    } catch (err) {
+      if (err instanceof Error && /Unknown extension RPC method.*"poll_turn_state"/i.test(err.message)) {
+        const session = await this.inspectSession({ ensureOpen: false });
+        if (session.status === "disconnected" || session.status === "needs_login" || session.status === "needs_human_verification") {
+          return { session };
+        }
+        return { session, probe: await this.probeStream() };
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        session: {
+          status: "error",
+          url: "",
+          conversationId: null,
+          title: null,
+          currentModel: null,
+          connectionMode: this.connectionMode,
+          actionRequired: "Gemini web frontend stopped responding during generation.",
+          errorDetail: detail,
+        },
+      };
+    }
+  }
+
+  async extractRawTurn(
+    index: number,
+    opts: { includeThoughts: boolean; extractImages: boolean },
+  ): Promise<RawDomResponseExtraction> {
+    return this.callSlotRpc<RawDomResponseExtraction>(
+      "extract_raw_turn",
+      {
+        index,
+        includeThoughts: opts.includeThoughts,
+        extractImages: opts.extractImages,
+      },
+      45_000,
+    );
+  }
+
+  async extractRawConversation(opts: {
+    lastNTurns: number;
+    includeThoughts: boolean;
+  }): Promise<RawConversationTurn[]> {
+    return this.callSlotRpc<RawConversationTurn[]>(
+      "extract_raw_conversation",
+      {
+        lastNTurns: opts.lastNTurns,
+        includeThoughts: opts.includeThoughts,
+      },
+      45_000,
+    );
+  }
+
+  async captureScreenshot(opts: {
+    fullPage?: boolean;
+    activateIfNeeded?: boolean;
+  }): Promise<Buffer> {
+    const res = await this.bridge.callRpc<{ base64: string }>("capture_screenshot", {
+      activateIfNeeded: Boolean(opts.activateIfNeeded),
+    });
+    return Buffer.from(res.base64, "base64");
+  }
+
+  getDiagnostics(): Record<string, unknown> {
+    return {
+      driver: "extension",
+      extensionConnected: this.bridge.isClientConnected(),
+      extensionVersion: this.bridge.extensionVersion,
+      bridgeEndpoint: `ws://127.0.0.1:${this.bridge.port}/gemini-mcp`,
+      tokenConfigPath: this.bridge.tokenConfigPath,
+    };
+  }
+
+  async getUsage(opts?: { authUser?: string; forceRefresh?: boolean }): Promise<UsageSnapshot> {
+    if (!this.bridge.isClientConnected()) {
+      return {
+        ok: false,
+        windows: [],
+        fetchedAt: Date.now(),
+        error: `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      };
+    }
+    return this.bridge.callRpc<UsageSnapshot>(
+      "get_usage",
+      {
+        authUser: opts?.authUser ?? this.config.authUser,
+        forceRefresh: Boolean(opts?.forceRefresh),
+      },
+      16_000,
+    );
+  }
+
+  async listGems(opts?: {
+    includeHidden?: boolean;
+    authUser?: string;
+  }): Promise<{ gems: GemSummary[] }> {
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    return this.bridge.callRpc<{ gems: GemSummary[] }>(
+      "fast_list_gems",
+      {
+        includeHidden: Boolean(opts?.includeHidden),
+        authUser: opts?.authUser ?? this.config.authUser,
+      },
+      16_000,
+    );
+  }
+
+  async fastGenerate(opts: FastGenerateParams): Promise<FastGenerateResult> {
+    if (!this.config.appUrl.startsWith("https://gemini.google.com")) {
+      throw new Error("FAST_PATH_SKIP: non-production appUrl uses DOM driver.");
+    }
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `FAST_TRANSPORT_UNAVAILABLE: Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    const feature = opts.feature ?? "default";
+    if (feature !== "default" && !isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 6, 0)) {
+      throw new Error("FAST_PATH_SKIP: Extension < 2.6.0 does not support zero-tab feature modes.");
+    }
+    const isCarbon = typeof opts.model === "string" && /carbon|argon/i.test(opts.model);
+    const timeoutMs =
+      opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 300_000 : 180_000);
+    // Respect caller's exact timeoutMs (+ small bridge slack) instead of inflating to 360s.
+    const hardTimeoutMs = timeoutMs + 15_000;
+    const idleTimeoutMs =
+      feature === "deep_research"
+        ? Math.min(210_000, Math.max(120_000, timeoutMs + 10_000))
+        : isCarbon
+          ? Math.min(190_000, Math.max(120_000, timeoutMs + 10_000))
+          : Math.min(135_000, Math.max(100_000, timeoutMs + 10_000));
+    return this.bridge.callRpc<FastGenerateResult>(
+      "fast_generate",
+      {
+        ...(opts.jobId ? { jobId: opts.jobId } : {}),
+        prompt: opts.prompt,
+        ...(feature !== "default" ? { feature } : {}),
+        ...(opts.researchPlanAction ? { researchPlanAction: opts.researchPlanAction } : {}),
+        ...(opts.confirmResearchPlan ? { confirmResearchPlan: true } : {}),
+        model: opts.model,
+        ...(opts.gemId ? { gemId: opts.gemId } : {}),
+        ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
+        temporary: opts.temporary !== false,
+        ...(opts.deferTemporaryDelete ? { deferTemporaryDelete: true } : {}),
+        ...(opts.fetchImages ? { fetchImages: true } : {}),
+        ...(opts.files && opts.files.length > 0
+          ? {
+              files: opts.files.map((f) => ({
+                name: f.name,
+                mimeType: f.mimeType,
+                bytes: f.bytes,
+                base64: f.base64,
+              })),
+            }
+          : {}),
+        ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
+        ...(opts.responseId ? { responseId: opts.responseId } : {}),
+        ...(opts.choiceId ? { choiceId: opts.choiceId } : {}),
+        authUser: opts.authUser ?? this.config.authUser,
+        timeoutMs,
+      },
+      idleTimeoutMs,
+      {
+        onProgress: opts.onProgress,
+        hardTimeoutMs,
+      },
+    );
+  }
+
+  async fastGetConversation(opts: {
+    conversationId: string;
+    lastNTurns: number;
+    includeThoughts: boolean;
+    authUser?: string;
+  }): Promise<FastGetConversationResult> {
+    if (!this.config.appUrl.startsWith("https://gemini.google.com")) {
+      throw new Error("FAST_PATH_SKIP: non-production appUrl uses DOM driver.");
+    }
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `FAST_TRANSPORT_UNAVAILABLE: Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    if (!isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 6, 0)) {
+      throw new Error("FAST_PATH_SKIP: Extension < 2.6.0 does not support zero-tab conversation read.");
+    }
+    const target = normalizeConversationTarget(
+      opts.conversationId,
+      withAuthUserUrl(this.config.appUrl, opts.authUser ?? this.config.authUser),
+    );
+    return this.bridge.callRpc<FastGetConversationResult>(
+      "fast_get_conversation",
+      {
+        conversationId: target.id,
+        lastNTurns: opts.lastNTurns,
+        includeThoughts: opts.includeThoughts,
+        authUser: opts.authUser ?? this.config.authUser,
+      },
+      20_000,
+    );
+  }
+
+  async listNotebooks(opts?: { authUser?: string }): Promise<{ notebooks: GeminiNotebookSummary[] }> {
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    if (!isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 7, 0)) {
+      throw new Error("Extension >= 2.7.0 is required for zero-tab NotebookLM listing.");
+    }
+    return this.bridge.callRpc<{ notebooks: GeminiNotebookSummary[] }>(
+      "fast_list_notebooks",
+      { authUser: opts?.authUser ?? this.config.authUser },
+      15_000,
+    );
+  }
+
+  async manageTask(opts: ManageTaskParams): Promise<{
+    ok?: boolean;
+    action?: string;
+    taskId?: string;
+    tasks?: GeminiScheduledTask[];
+    maxRunningTasks?: number;
+    task?: GeminiScheduledTask | null;
+    raw?: unknown;
+  }> {
+    if (!this.bridge.isClientConnected()) {
+      throw new Error(
+        `Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+      );
+    }
+    if (!isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 7, 0)) {
+      throw new Error("Extension >= 2.7.0 is required for zero-tab Gemini Tasks management.");
+    }
+    const rpcMethod = opts.action === "list" ? "fast_list_tasks" : "fast_manage_task";
+    return this.bridge.callRpc(
+      rpcMethod,
+      { ...opts, authUser: opts.authUser ?? this.config.authUser },
+      15_000,
+    );
+  }
+
+  async deleteConversations(
+    conversationIds: string[],
+    opts?: { authUser?: string },
+  ): Promise<DeleteConversationsResult> {
+    const failed = (error: string) => conversationIds.map((id) => ({ id, error }));
+    if (conversationIds.length === 0) return { deleted: [], failed: [] };
+    if (!this.bridge.isClientConnected()) {
+      return { deleted: [], failed: failed("EXTENSION_DISCONNECTED") };
+    }
+    if (!isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 5, 0)) {
+      return { deleted: [], failed: failed("EXTENSION_VERSION_UNSUPPORTED"), unsupported: true };
+    }
+    return this.bridge.callRpc<DeleteConversationsResult>(
+      "fast_delete_conversations",
+      { conversationIds, authUser: opts?.authUser ?? this.config.authUser },
+      45_000,
+    );
+  }
+
+  onConnected(listener: () => void): () => void {
+    return this.bridge.onClientConnected(listener);
+  }
+
+  async cancelFastGenerate(jobId: string): Promise<boolean> {
+    if (!this.bridge.isClientConnected() || !jobId) return false;
+    try {
+      const res = await this.bridge.callRpc<{ cancelled?: boolean }>(
+        "cancel_fast_generate",
+        { jobId },
+        5_000,
+      );
+      return Boolean(res?.cancelled);
+    } catch {
+      return false;
+    }
+  }
+
+  async closeManagedTab(allSlots = false): Promise<void> {
+    if (!this.bridge.isClientConnected()) return;
+    await this.bridge.callRpc("close_managed_tab", allSlots ? { allSlots: true } : {}, 6_000).catch(() => {});
+  }
+
+  async shutdown(): Promise<void> {
+    await this.closeManagedTab(true);
+    this.slotMutexes.clear();
+    this.logger.info("Shutting down extension bridge driver.");
+    await this.bridge.stop();
+  }
+}

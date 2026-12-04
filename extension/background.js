@@ -1,0 +1,4346 @@
+// Gemini App MCP Bridge — Chrome MV3 Service Worker
+// Strict minimal permissions: no cookies, no <all_urls>.
+// Connects to local 127.0.0.1 WebSocket bridge using mutual HMAC-SHA256 handshake.
+
+const DEFAULT_SETTINGS = {
+  enabled: true,
+  port: 17321,
+  token: "",
+  authUser: "",
+};
+
+const RECONNECT_ALARM = "gemini-mcp-reconnect";
+const IDLE_CLOSE_MS = 45_000;
+const USAGE_QUERY_SIGNATURE = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=";
+const USAGE_VARIABLES = {
+  g1Request: {
+    entrypoints: [
+      "GEMINI_USAGE_SETTINGS_UPGRADE_BANNER",
+      "GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD",
+      "GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER",
+    ],
+  },
+  workspaceRequest: {
+    recommendationsForSurfaceRequests: [
+      {
+        recommendationSurface: { rpOnramp: "GEMINI_CHAT_USAGE_LIMITS_UPSELL", version: "1" },
+        maxRecommendationCount: 1,
+      },
+    ],
+  },
+};
+const USAGE_POOLS = [
+  { poolType: "GXU_FIVE_HOURLY", name: "5 hours", spanSeconds: 5 * 3600 },
+  { poolType: "GXU_WEEKLY", name: "7 days", spanSeconds: 7 * 24 * 3600 },
+];
+const USAGE_FRESH_MS = 30_000;
+const USAGE_RETRY_MS = 10 * 60_000;
+const USAGE_ASKED_AGAIN_MS = 60_000;
+const usageCache = new Map(); // authUserKey -> { at, promise, snapshot, failed }
+const usageAskedAt = new Map(); // authUserKey -> ms
+const APP_TOKEN_TTL_MS = 20 * 60_000;
+const DEFAULT_BL = "boq_gemini-web-uiserver_20261118.04_p0";
+const BL_VALUE_RE = /^boq_[a-z0-9-]+_\d{8}\.\d{2}_p\d+$/;
+const SNLM0E_RE = /"SNlM0e":"([^"]{10,200})"/;
+const CFB2H_RE = /"cfb2h":"([^"]{10,120})"/;
+const appTokenCache = new Map(); // authSlot -> { at, xsrf, bl }
+const FAST_MODEL_HEX = {
+  carbon: "95a4c0abcba24364",
+  neon: "e6fa609c3fa255c0",
+  hydrogen: "56fdd199312815e2",
+  flashLite: "cf41b0e0dd7d53e5",
+};
+const FAST_INNER_SLOTS = 99;
+const GEM_FLAG_INDEX = 19;
+const FAST_FEATURE_MODE = {
+  deep_research: 1,
+  canvas: 2,
+  create_image: 14,
+  remy: 40,
+};
+const BATCH_EXEC_MODEL_HEADER =
+  "[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]";
+const FAST_ARTIFACTS_URL_RE =
+  /!?\[[^\]]*\]\(https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+\)|https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+/g;
+const dynamicModelCache = new Map(); // authSlot -> { at, models }
+const DYNAMIC_MODEL_TTL_MS = 10 * 60_000;
+const VERIFICATION_URL_RE =
+  /google\.com\/sorry|\/challenge\/|\/recaptcha\/|accounts\.google\.com\/v3\/signin\/challenge/i;
+const LOGIN_HOST_RE = /^(accounts|workspace)\.google\.com$/i;
+
+let socket = null;
+let socketAuthenticated = false;
+let socketCreatedAtMs = 0;
+let lastSocketInboundMs = 0;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let lastConnectionError = null;
+let lastStatusSummary = "disconnected";
+let activeManagedTabId = null;
+const slotManagedTabs = new Map(); // non-default tabSlot -> tabId
+const slotLastActivityMs = new Map(); // non-default tabSlot -> ms
+const slotLifecycleTails = new Map(); // tabSlot -> Promise
+const managedScriptsByTabId = new Map(); // tabId -> { tabId, url, ready }
+let sessionAuthUser = undefined;
+let tabLifecycleTail = Promise.resolve();
+let managedScripts = null;
+let lastRpcActivityMs = 0;
+let inFlightRpcCount = 0;
+
+function normalizeTabSlot(raw) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return s && s !== "default" ? s : "default";
+}
+
+function getAllOwnedManagedTabIds() {
+  const owned = new Set();
+  if (Number.isInteger(activeManagedTabId)) owned.add(activeManagedTabId);
+  for (const id of slotManagedTabs.values()) {
+    if (Number.isInteger(id)) owned.add(id);
+  }
+  return owned;
+}
+
+function isOwnedManagedTabId(tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  if (tabId === activeManagedTabId) return true;
+  for (const id of slotManagedTabs.values()) {
+    if (id === tabId) return true;
+  }
+  return false;
+}
+
+function buildAppBaseUrl(authUser) {
+  const clean = typeof authUser === "string" ? authUser.trim() : "";
+  if (clean && /^\d+$/.test(clean)) {
+    return `https://gemini.google.com/u/${clean}/app`;
+  }
+  return "https://gemini.google.com/app";
+}
+
+function isGeminiOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname === "gemini.google.com";
+  } catch {
+    return false;
+  }
+}
+
+function withManagedBootstrapHash(url) {
+  return isGeminiOrigin(url) && !url.includes("#") ? url + "#__gemini_mcp" : url;
+}
+
+function extractConversationId(url) {
+  try {
+    const parsed = new URL(url);
+    const appMatch = parsed.pathname.match(/(?:\/u\/\d+)?\/app\/([a-zA-Z0-9_-]{3,})/);
+    if (appMatch) return appMatch[1];
+    const gemMatch = parsed.pathname.match(/(?:\/u\/\d+)?\/gem\/[^/]+\/([a-zA-Z0-9_-]{3,})/);
+    if (gemMatch) return gemMatch[1];
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function classifyOffOriginUrl(url) {
+  if (!url) return null;
+  if (VERIFICATION_URL_RE.test(url)) {
+    return {
+      status: "needs_human_verification",
+      url,
+      conversationId: null,
+      title: null,
+      currentModel: null,
+      connectionMode: "extension",
+      actionRequired:
+        "Google requires human verification (CAPTCHA / 2FA) in the isolated Gemini tab. Click the Gemini MCP extension icon -> Jump to Gemini Tab to complete it manually.",
+    };
+  }
+  try {
+    const host = new URL(url).hostname;
+    if (LOGIN_HOST_RE.test(host)) {
+      return {
+        status: "needs_login",
+        url,
+        conversationId: null,
+        title: null,
+        currentModel: null,
+        connectionMode: "extension",
+        actionRequired:
+          "Please sign in to your Google account in the isolated Gemini tab. Click the Gemini MCP extension icon -> Jump to Gemini Tab.",
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function loadBundledLocalConfig(forceOverwrite = false) {
+  try {
+    const existing = await chrome.storage.local.get(["token"]);
+    if (!forceOverwrite && typeof existing.token === "string" && existing.token.trim().length >= 32) {
+      return false;
+    }
+    const resp = await fetch(chrome.runtime.getURL("local-config.json"));
+    if (!resp.ok) return false;
+    const data = await resp.json();
+    if (!data || typeof data !== "object" || typeof data.token !== "string" || data.token.trim().length < 16) {
+      return false;
+    }
+    const next = {
+      enabled: true,
+      token: data.token.trim(),
+      ...(Number.isInteger(data.port) && data.port >= 1024 && data.port <= 65535
+        ? { port: data.port }
+        : {}),
+      ...(typeof data.authUser === "string" ? { authUser: data.authUser.trim() } : {}),
+    };
+    await chrome.storage.local.set(next);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function getSettings() {
+  await loadBundledLocalConfig(false);
+  const stored = await chrome.storage.local.get([
+    "enabled",
+    "port",
+    "token",
+    "authUser",
+  ]);
+  return {
+    enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : DEFAULT_SETTINGS.enabled,
+    port: Number.isInteger(stored.port) && stored.port > 0 ? stored.port : DEFAULT_SETTINGS.port,
+    token: typeof stored.token === "string" ? stored.token.trim() : "",
+    authUser: typeof stored.authUser === "string" ? stored.authUser.trim() : "",
+  };
+}
+
+async function recordRpcActivity(ts = Date.now()) {
+  lastRpcActivityMs = ts;
+  if (chrome.storage?.local?.set) {
+    await chrome.storage.local.set({ lastRpcActivityMs: ts }).catch(() => {});
+  }
+}
+
+async function readPersistedTabState() {
+  const sessionData = await chrome.storage?.session?.get?.(["managedTabId"]).catch(() => ({}));
+  const localData = await chrome.storage?.local
+    ?.get?.(["managedTabId", "managedTabIds", "lastRpcActivityMs"])
+    .catch(() => ({}));
+  const tabId = Number.isInteger(activeManagedTabId)
+    ? activeManagedTabId
+    : Number.isInteger(sessionData?.managedTabId)
+      ? sessionData.managedTabId
+      : Number.isInteger(localData?.managedTabId)
+        ? localData.managedTabId
+        : null;
+  const knownIds = Array.isArray(localData?.managedTabIds)
+    ? localData.managedTabIds.filter((id) => Number.isInteger(id))
+    : [];
+  const activityMs =
+    lastRpcActivityMs > 0
+      ? lastRpcActivityMs
+      : Number.isFinite(localData?.lastRpcActivityMs) && localData.lastRpcActivityMs > 0
+        ? localData.lastRpcActivityMs
+        : 0;
+  if (activityMs > 0 && lastRpcActivityMs === 0) {
+    lastRpcActivityMs = activityMs;
+  }
+  return { tabId, knownIds, activityMs };
+}
+
+async function persistSlotManagedTabs() {
+  const obj = Object.fromEntries(slotManagedTabs.entries());
+  if (chrome.storage?.session?.set) {
+    await chrome.storage.session.set({ slotManagedTabs: obj }).catch(() => {});
+  }
+  if (chrome.storage?.local?.set) {
+    await chrome.storage.local.set({ slotManagedTabs: obj }).catch(() => {});
+  }
+}
+
+async function hydrateSlotManagedTabs() {
+  const sessionData = await chrome.storage?.session?.get?.(["slotManagedTabs"]).catch(() => ({}));
+  const localData = await chrome.storage?.local?.get?.(["slotManagedTabs"]).catch(() => ({}));
+  const raw =
+    (sessionData?.slotManagedTabs && typeof sessionData.slotManagedTabs === "object"
+      ? sessionData.slotManagedTabs
+      : null) ||
+    (localData?.slotManagedTabs && typeof localData.slotManagedTabs === "object"
+      ? localData.slotManagedTabs
+      : null);
+  if (!raw) return;
+  const now = Date.now();
+  for (const [k, v] of Object.entries(raw)) {
+    if (k && k !== "default" && Number.isInteger(v) && !slotManagedTabs.has(k)) {
+      slotManagedTabs.set(k, v);
+      if (!slotLastActivityMs.has(k)) slotLastActivityMs.set(k, now);
+    }
+  }
+}
+
+async function setManagedTabId(tabId, tabSlot = "default") {
+  const slot = normalizeTabSlot(tabSlot);
+  if (slot !== "default") {
+    const prevId = slotManagedTabs.get(slot);
+    if (Number.isInteger(prevId) && prevId !== tabId) {
+      managedScriptsByTabId.delete(prevId);
+    }
+    if (Number.isInteger(tabId)) {
+      slotManagedTabs.set(slot, tabId);
+      slotLastActivityMs.set(slot, Date.now());
+      if (chrome.storage?.local?.set) {
+        const localData = await chrome.storage.local.get(["managedTabIds"]).catch(() => ({}));
+        const prev = Array.isArray(localData?.managedTabIds)
+          ? localData.managedTabIds.filter((id) => Number.isInteger(id))
+          : [];
+        const nextIds = Array.from(new Set([...prev.slice(-24), tabId]));
+        await chrome.storage.local.set({ managedTabIds: nextIds }).catch(() => {});
+      }
+    } else {
+      slotManagedTabs.delete(slot);
+      slotLastActivityMs.delete(slot);
+    }
+    await persistSlotManagedTabs();
+    return;
+  }
+  if (tabId !== activeManagedTabId) {
+    if (Number.isInteger(activeManagedTabId)) managedScriptsByTabId.delete(activeManagedTabId);
+    managedScripts = null;
+  }
+  activeManagedTabId = tabId;
+  if (chrome.storage?.session?.set) {
+    await chrome.storage.session.set({ managedTabId: tabId }).catch(() => {});
+  }
+  if (chrome.storage?.local?.set) {
+    const localData = await chrome.storage.local.get(["managedTabIds"]).catch(() => ({}));
+    const prev = Array.isArray(localData?.managedTabIds)
+      ? localData.managedTabIds.filter((id) => Number.isInteger(id))
+      : [];
+    const nextIds = Number.isInteger(tabId)
+      ? Array.from(new Set([...prev.slice(-24), tabId]))
+      : prev;
+    await chrome.storage.local.set({ managedTabId: tabId, managedTabIds: nextIds }).catch(() => {});
+  }
+}
+
+async function updateBadge(state) {
+  lastStatusSummary = state;
+  if (state === "connected") {
+    await chrome.action.setBadgeText({ text: "ON" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
+  } else if (state === "gate_warning") {
+    await chrome.action.setBadgeText({ text: "!" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
+  } else if (state === "login_warning") {
+    await chrome.action.setBadgeText({ text: "!" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+  } else {
+    await chrome.action.setBadgeText({ text: "OFF" });
+    await chrome.action.setBadgeBackgroundColor({ color: "#64748b" });
+  }
+}
+
+// --- WebCrypto HMAC-SHA256 helpers ---
+
+function toHex(buffer) {
+  return Array.from(new Uint8Array(buffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomNonceHex(bytes = 24) {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return toHex(arr);
+}
+
+async function hmacSha256Hex(secret, payload) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(payload));
+  return toHex(sig);
+}
+
+function timingSafeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// --- Isolated Managed Tab ---
+
+function urlMatchesAuthUser(rawUrl, authUser) {
+  if (!authUser) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname !== "gemini.google.com") return true;
+    return parsed.pathname === `/u/${authUser}/app` || parsed.pathname.startsWith(`/u/${authUser}/`);
+  } catch {
+    return false;
+  }
+}
+
+function withTabLifecycle(operation, tabSlot = "default") {
+  const slot = normalizeTabSlot(tabSlot);
+  if (slot === "default") {
+    const next = tabLifecycleTail.then(operation);
+    tabLifecycleTail = next.catch(() => {});
+    return next;
+  }
+  const prev = slotLifecycleTails.get(slot) || Promise.resolve();
+  const next = prev.then(operation);
+  slotLifecycleTails.set(
+    slot,
+    next.catch(() => {}).finally(() => {
+      if (slotLifecycleTails.get(slot) === tracked) slotLifecycleTails.delete(slot);
+    }),
+  );
+  const tracked = slotLifecycleTails.get(slot);
+  return next;
+}
+
+async function findExistingManagedTab(tabSlot = "default") {
+  const slot = normalizeTabSlot(tabSlot);
+  let candidateId;
+  if (slot !== "default") {
+    if (!slotManagedTabs.has(slot)) {
+      await hydrateSlotManagedTabs();
+    }
+    candidateId = slotManagedTabs.get(slot) ?? null;
+  } else {
+    const state = await readPersistedTabState();
+    candidateId = state.tabId;
+  }
+  if (!Number.isInteger(candidateId)) return null;
+
+  const tab = await chrome.tabs.get(candidateId).catch(() => null);
+  if (!tab) {
+    await setManagedTabId(null, slot);
+    return null;
+  }
+  const win = await chrome.windows?.get?.(tab.windowId).catch(() => null);
+  if (win?.type === "popup") {
+    await chrome.tabs.remove(tab.id).catch(() => {});
+    await setManagedTabId(null, slot);
+    return null;
+  }
+  if (slot === "default") {
+    activeManagedTabId = tab.id;
+  } else {
+    slotManagedTabs.set(slot, tab.id);
+  }
+  return tab;
+}
+
+async function sweepOrphanManagedTabs(keepTabId = activeManagedTabId) {
+  const { knownIds } = await readPersistedTabState();
+  const keepSet = getAllOwnedManagedTabIds();
+  if (Number.isInteger(keepTabId)) keepSet.add(keepTabId);
+  const survivingIds = [];
+
+  for (const id of knownIds) {
+    if (keepSet.has(id)) {
+      survivingIds.push(id);
+      continue;
+    }
+    const t = await chrome.tabs.get(id).catch(() => null);
+    if (!t) continue;
+    if (t.active) {
+      survivingIds.push(id);
+      continue;
+    }
+    await chrome.tabs.remove(id).catch(() => {});
+  }
+
+  if (typeof chrome.tabs?.query === "function") {
+    const geminiTabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" }).catch(() => []);
+    for (const t of geminiTabs) {
+      if (!t || !Number.isInteger(t.id) || keepSet.has(t.id) || t.active) continue;
+      const rawUrl = `${t.pendingUrl || ""} ${t.url || ""}`;
+      if (rawUrl.includes("#__gemini_mcp")) {
+        await chrome.tabs.remove(t.id).catch(() => {});
+        continue;
+      }
+      if (!t.discarded && t.status === "complete" && typeof chrome.scripting?.executeScript === "function") {
+        const owned = await withBoundedTimeout(
+          chrome.scripting.executeScript({
+            target: { tabId: t.id },
+            world: "MAIN",
+            func: () => window.name === "__gemini_mcp_isolated_tab__",
+          }),
+          2500,
+          "checkOrphanTab",
+        )
+          .then((res) => Boolean(res?.[0]?.result))
+          .catch(() => false);
+        if (owned) {
+          await chrome.tabs.remove(t.id).catch(() => {});
+        }
+      }
+    }
+  }
+
+  if (chrome.storage?.local?.set) {
+    await chrome.storage.local
+      .set({
+        managedTabIds: Array.from(new Set([...survivingIds, ...keepSet])),
+      })
+      .catch(() => {});
+  }
+}
+
+function closeManagedTab(tabSlot, allSlots = false) {
+  if (allSlots) {
+    return withTabLifecycle(async () => {
+      await hydrateSlotManagedTabs();
+      let closedCount = 0;
+      for (const slot of Array.from(slotManagedTabs.keys())) {
+        const tab = await findExistingManagedTab(slot);
+        if (tab && !tab.active) {
+          await chrome.tabs.remove(tab.id).catch(() => {});
+          await setManagedTabId(null, slot);
+          closedCount += 1;
+        }
+      }
+      const existing = await findExistingManagedTab("default");
+      if (existing && !existing.active) {
+        await chrome.tabs.remove(existing.id).catch(() => {});
+        await setManagedTabId(null, "default");
+        closedCount += 1;
+      }
+      await sweepOrphanManagedTabs(existing?.active ? existing.id : null);
+      return { closed: closedCount > 0, closedCount, allSlots: true };
+    });
+  }
+  const slot = normalizeTabSlot(tabSlot);
+  return withTabLifecycle(async () => {
+    const existing = await findExistingManagedTab(slot);
+    let closed = false;
+    if (existing && !existing.active) {
+      await chrome.tabs.remove(existing.id).catch(() => {});
+      await setManagedTabId(null, slot);
+      closed = true;
+    }
+    await sweepOrphanManagedTabs(existing?.active ? existing.id : null);
+    return { closed, tabSlot: slot };
+  }, slot);
+}
+
+function withBoundedTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`FRONTEND_UNRESPONSIVE: ${label} timed out after ${ms}ms`)),
+      ms,
+    );
+    if (timer && typeof timer.unref === "function") timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function isErrorPageUrl(rawUrl) {
+  return typeof rawUrl === "string" && (rawUrl.startsWith("chrome-error://") || rawUrl === "about:blank");
+}
+
+async function waitForTabLoaded(tabId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const tab = await chrome.tabs.get(tabId);
+    if (tab.status === "complete" || isErrorPageUrl(tab.url) || isErrorPageUrl(tab.pendingUrl)) {
+      return tab;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return chrome.tabs.get(tabId);
+}
+
+async function navigateManagedTab(tab, targetUrl) {
+  managedScriptsByTabId.delete(tab.id);
+  if (tab.id === activeManagedTabId) managedScripts = null;
+  let listener;
+  let timer;
+  const canListen = typeof chrome.tabs?.onUpdated?.addListener === "function";
+  const loaded = canListen
+    ? new Promise((resolve) => {
+        listener = (tabId, change) => {
+          if (tabId === tab.id && change.status === "complete") resolve();
+        };
+        chrome.tabs.onUpdated.addListener(listener);
+        // Resolve after 6s even if a background beacon keeps tab.status="loading";
+        // content verification checks the live DOM before proceeding.
+        timer = setTimeout(resolve, 6000);
+      })
+    : Promise.resolve();
+  try {
+    const nextUrl = isGeminiOrigin(tab.url || "") ? targetUrl : withManagedBootstrapHash(targetUrl);
+    const navigation = tab.url === targetUrl
+      ? chrome.tabs.reload(tab.id)
+      : chrome.tabs.update(tab.id, { url: nextUrl });
+    await Promise.all([navigation, loaded]);
+    if (!canListen) {
+      return await waitForTabLoaded(tab.id);
+    }
+    return await chrome.tabs.get(tab.id);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (listener && typeof chrome.tabs?.onUpdated?.removeListener === "function") {
+      chrome.tabs.onUpdated.removeListener(listener);
+    }
+  }
+}
+
+async function ensureManagedTabLocked(options = {}) {
+  const { navigateIfNeeded = true, bringToFront = false, authUser, forceReload = false, tabSlot } = options;
+  const slot = normalizeTabSlot(tabSlot);
+  const settings = await getSettings();
+  const effectiveAuthUser = authUser ?? sessionAuthUser ?? settings.authUser;
+  const appUrl = buildAppBaseUrl(effectiveAuthUser);
+
+  let tab = await findExistingManagedTab(slot);
+
+  if (!tab) {
+    // STRICT ZERO-POPUP RULE: NEVER call chrome.windows.create!
+    // Only open a silent inactive background tab (active: false) inside an already-open normal browser window.
+    let targetWindowId;
+    if (typeof chrome.windows?.getAll === "function") {
+      const normalWins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+      if (!normalWins || normalWins.length === 0) {
+        throw new Error(
+          "No open Chrome window found. Gemini MCP refuses to spawn new windows/popups; open Chrome normally when you want to use it.",
+        );
+      }
+      const focusedWin =
+        normalWins.find((w) => w.focused) ||
+        normalWins.find((w) => w.state !== "minimized") ||
+        normalWins[0];
+      targetWindowId = focusedWin?.id;
+    }
+    const createOpts = {
+      url: withManagedBootstrapHash(appUrl),
+      active: Boolean(bringToFront),
+      ...(Number.isInteger(targetWindowId) ? { windowId: targetWindowId } : {}),
+    };
+    tab = await chrome.tabs.create(createOpts);
+    await setManagedTabId(tab.id, slot);
+    tab = await waitForTabLoaded(tab.id);
+  } else {
+    const currentUrl = tab.pendingUrl || tab.url || "";
+    const offOriginGate = classifyOffOriginUrl(currentUrl);
+    const needsAuthSlotSwitch =
+      Boolean(effectiveAuthUser) &&
+      isGeminiOrigin(currentUrl) &&
+      !urlMatchesAuthUser(currentUrl, effectiveAuthUser);
+
+    if (forceReload) {
+      tab = await navigateManagedTab(tab, withManagedBootstrapHash(appUrl));
+    } else if (navigateIfNeeded && !offOriginGate && (!isGeminiOrigin(currentUrl) || needsAuthSlotSwitch)) {
+      tab = await navigateManagedTab(tab, appUrl);
+    } else if (tab.discarded) {
+      tab = await navigateManagedTab(tab, withManagedBootstrapHash(tab.url || appUrl));
+    }
+    if (bringToFront) {
+      await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+    }
+  }
+
+  const finalUrl = tab.pendingUrl || tab.url || "";
+  if (
+    effectiveAuthUser &&
+    isGeminiOrigin(finalUrl) &&
+    !classifyOffOriginUrl(finalUrl) &&
+    !urlMatchesAuthUser(finalUrl, effectiveAuthUser)
+  ) {
+    throw new Error(
+      `Failed to confirm Google account slot "/u/${effectiveAuthUser}/" (active URL: "${finalUrl}").`,
+    );
+  }
+
+  if (!tab.discarded && !isErrorPageUrl(finalUrl) && tab.status === "complete" && isGeminiOrigin(finalUrl) && !classifyOffOriginUrl(finalUrl)) {
+    await ensureManagedScripts(tab);
+  }
+  void sweepOrphanManagedTabs(tab.id).catch(() => {});
+  return tab;
+}
+
+function ensureManagedTab(options = {}) {
+  return withTabLifecycle(() => ensureManagedTabLocked(options), options?.tabSlot);
+}
+
+function resetManagedTab(tabSlot) {
+  const slot = normalizeTabSlot(tabSlot);
+  return withTabLifecycle(async () => {
+    const existing = await findExistingManagedTab(slot);
+    if (existing) await chrome.tabs.remove(existing.id).catch(() => {});
+    await setManagedTabId(null, slot);
+    lastRpcActivityMs = Date.now();
+    return ensureManagedTabLocked({ navigateIfNeeded: true, bringToFront: false, tabSlot: slot });
+  }, slot);
+}
+
+async function ensureManagedScripts(tab) {
+  if (!isOwnedManagedTabId(tab.id)) throw new Error("Managed tab changed before script injection.");
+  const currentUrl = tab.pendingUrl || tab.url || "";
+  const existing = managedScriptsByTabId.get(tab.id);
+  if (existing?.tabId === tab.id && existing.url === currentUrl) return existing.ready;
+
+  const injection = { tabId: tab.id, url: currentUrl, ready: null };
+  managedScriptsByTabId.set(tab.id, injection);
+  if (tab.id === activeManagedTabId) managedScripts = injection;
+  injection.ready = (async () => {
+    const target = { tabId: tab.id };
+    const [main] = await withBoundedTimeout(
+      chrome.scripting.executeScript({ target, files: ["page-awake.js"], world: "MAIN" }),
+      7000,
+      "executeScript(page-awake.js)",
+    );
+    if (managedScriptsByTabId.get(tab.id) !== injection || !isOwnedManagedTabId(tab.id)) {
+      throw new Error("Managed document changed before script injection.");
+    }
+    // Pin the isolated script to the same document as the MAIN hook.
+    const contentTarget = main?.documentId
+      ? { tabId: tab.id, documentIds: [main.documentId] }
+      : target;
+    await withBoundedTimeout(
+      chrome.scripting.executeScript({ target: contentTarget, files: ["content.js"] }),
+      7000,
+      "executeScript(content.js)",
+    );
+    return main?.documentId;
+  })().catch((err) => {
+    if (managedScriptsByTabId.get(tab.id) === injection) managedScriptsByTabId.delete(tab.id);
+    if (managedScripts === injection) managedScripts = null;
+    throw err;
+  });
+  return injection.ready;
+}
+
+async function sendToContentScript(tab, payload, retry = true) {
+  const currentUrl = tab.pendingUrl || tab.url || "";
+  if (isErrorPageUrl(currentUrl)) {
+    return {
+      __offOriginGate: {
+        status: "error",
+        url: currentUrl,
+        conversationId: null,
+        title: null,
+        currentModel: null,
+        actionRequired:
+          "Gemini web frontend failed to load in Chrome (network/proxy error page). Check connectivity and retry.",
+      },
+    };
+  }
+  const offOriginGate = classifyOffOriginUrl(currentUrl);
+  if (offOriginGate) {
+    await updateBadge(
+      offOriginGate.status === "needs_human_verification" ? "gate_warning" : "login_warning",
+    );
+    return { __offOriginGate: offOriginGate };
+  }
+
+  if (!isGeminiOrigin(currentUrl)) {
+    throw new Error(`Managed tab is not on gemini.google.com (current URL: ${currentUrl})`);
+  }
+
+  const enrichedPayload = { ...payload, __claimManagedTab: true };
+  const isFastInspect =
+    payload?.action === "inspect_session" ||
+    payload?.action === "poll_turn_state" ||
+    payload?.action === "check_managed_ownership";
+  const msgTimeoutMs = isFastInspect ? 6000 : 35000;
+  let injection;
+  let response;
+  try {
+    const pending = ensureManagedScripts(tab);
+    injection = managedScriptsByTabId.get(tab.id);
+    const documentId = await pending;
+    if (!isOwnedManagedTabId(tab.id)) throw new Error("Managed tab changed before RPC.");
+    const sendPromise = documentId
+      ? chrome.tabs.sendMessage(tab.id, enrichedPayload, { documentId })
+      : chrome.tabs.sendMessage(tab.id, enrichedPayload);
+    response = await withBoundedTimeout(sendPromise, msgTimeoutMs, `tabs.sendMessage(${payload?.action || "rpc"})`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!retry || !/Receiving end does not exist|Could not establish connection|No document with id/i.test(msg)) throw err;
+    if (managedScriptsByTabId.get(tab.id) === injection) managedScriptsByTabId.delete(tab.id);
+    if (managedScripts === injection) managedScripts = null;
+    const refreshed = await chrome.tabs.get(tab.id);
+    return sendToContentScript(refreshed, payload, false);
+  }
+  if (response && typeof response === "object" && typeof response.__error === "string") {
+    throw new Error(response.__error);
+  }
+  return response;
+}
+
+// --- RPC Command Dispatcher ---
+
+
+function noManagedSession() {
+  return {
+    status: "disconnected",
+    url: "",
+    conversationId: null,
+    title: null,
+    currentModel: null,
+    connectionMode: "extension",
+    actionRequired: "No isolated Gemini tab is available. Call gemini_status with ensureOpen=true.",
+  };
+}
+
+async function inspectManagedTab(withProbe, tabSlot) {
+  const slot = normalizeTabSlot(tabSlot);
+  const tab = await withTabLifecycle(async () => {
+    const existing = await findExistingManagedTab(slot);
+    if (withProbe && existing?.discarded) {
+      await chrome.tabs.reload(existing.id);
+      return waitForTabLoaded(existing.id);
+    }
+    return existing;
+  }, slot);
+  if (!tab || tab.discarded) {
+    const session = noManagedSession();
+    return withProbe ? { session } : session;
+  }
+  let res;
+  try {
+    res = await sendToContentScript(tab, { action: withProbe ? "poll_turn_state" : "inspect_session" });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    const session = {
+      status: "error",
+      url: tab.url || "",
+      conversationId: null,
+      title: null,
+      currentModel: null,
+      connectionMode: "extension",
+      isolatedTabId: tab.id,
+      actionRequired: "Gemini frontend tab failed to load or stopped responding.",
+      errorDetail: detail,
+    };
+    return withProbe ? { session } : session;
+  }
+  const snapshot = res.__offOriginGate ?? (withProbe ? res.session : res);
+  const session = { ...snapshot, connectionMode: "extension", isolatedTabId: tab.id };
+  const badge = session.status === "needs_human_verification" ? "gate_warning"
+    : session.status === "needs_login" ? "login_warning"
+    : socketAuthenticated ? "connected" : null;
+  if (badge && badge !== lastStatusSummary) await updateBadge(badge);
+  return withProbe ? { session, ...(res.probe ? { probe: res.probe } : {}) } : session;
+}
+
+function isManagedTabIdle(activityMs = lastRpcActivityMs) {
+  if (inFlightRpcCount > 0) return false;
+  if (!activityMs || activityMs <= 0) return true;
+  return Date.now() - activityMs >= IDLE_CLOSE_MS;
+}
+
+async function recycleIdleSlotTabs() {
+  const now = Date.now();
+  for (const [slot, tabId] of Array.from(slotManagedTabs.entries())) {
+    const lastMs = slotLastActivityMs.get(slot) || 0;
+    if (lastMs > 0 && now - lastMs < IDLE_CLOSE_MS) continue;
+    await withTabLifecycle(async () => {
+      if (slotManagedTabs.get(slot) !== tabId) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) {
+        await setManagedTabId(null, slot);
+        return;
+      }
+      if (tab.active || !isGeminiOrigin(tab.url || "")) return;
+      if (!tab.discarded) {
+        if (tab.status && tab.status !== "complete") return;
+        const session = await sendToContentScript(tab, { action: "inspect_session" }).catch(() => null);
+        // Never kill a live background tab when inspect_session fails/times out on slow network
+        if (!session) return;
+        if (
+          session.status === "generating" ||
+          session.status === "awaiting_research_plan" ||
+          session.status === "needs_login" ||
+          session.status === "needs_human_verification" ||
+          session.__offOriginGate
+        ) {
+          return;
+        }
+        if (session.status !== "ready" && session.status !== "error") return;
+      }
+      const curMs = slotLastActivityMs.get(slot) || 0;
+      if (curMs > 0 && Date.now() - curMs < IDLE_CLOSE_MS) return;
+      await chrome.tabs.remove(tab.id).catch(() => {});
+      await setManagedTabId(null, slot);
+    }, slot).catch(() => {});
+  }
+}
+
+function recycleIdleManagedTab() {
+  if (inFlightRpcCount > 0) return;
+  return withTabLifecycle(async () => {
+    await recycleIdleSlotTabs();
+    const { activityMs } = await readPersistedTabState();
+    if (!isManagedTabIdle(activityMs)) return;
+    const tab = await findExistingManagedTab();
+    if (!tab) {
+      await sweepOrphanManagedTabs(null);
+      return;
+    }
+    if (tab.active || !isGeminiOrigin(tab.url || "")) {
+      await sweepOrphanManagedTabs(tab.id);
+      return;
+    }
+    if (!tab.discarded) {
+      if (tab.status && tab.status !== "complete") return;
+      const session = await sendToContentScript(tab, { action: "inspect_session" }).catch(() => null);
+      if (!session) return;
+      if (
+        session.status === "generating" ||
+        session.status === "awaiting_research_plan" ||
+        session.status === "needs_login" ||
+        session.status === "needs_human_verification" ||
+        session.__offOriginGate
+      ) {
+        return;
+      }
+      if (session.status !== "ready" && session.status !== "error") return;
+    }
+    const current = await chrome.tabs.get(tab.id).catch(() => null);
+    if (
+      !current ||
+      current.active ||
+      current.url !== tab.url ||
+      current.pendingUrl ||
+      current.status === "loading" ||
+      !isManagedTabIdle(lastRpcActivityMs || activityMs)
+    ) {
+      return;
+    }
+    await chrome.tabs.remove(tab.id).catch(() => {});
+    await setManagedTabId(null);
+    await sweepOrphanManagedTabs(null);
+  });
+}
+
+function parseGeminiUsagePayload(rawText, fetchedAt) {
+  const start = rawText.indexOf("[");
+  if (start < 0) {
+    throw new Error("Gemini returned unreadable usage response (expected JSON array).");
+  }
+  const payloads = JSON.parse(rawText.slice(start));
+  for (const item of Array.isArray(payloads) ? payloads : []) {
+    const info = item?.data?.viewer?.rpcs?.getUsageInfo;
+    if (info) {
+      const rawPools = Array.isArray(info.pools) ? info.pools : [];
+      const windows = [];
+      for (const spec of USAGE_POOLS) {
+        const match = rawPools.find((p) => p?.poolType === spec.poolType);
+        if (typeof match?.percentageUsed !== "number" || !(match.percentageUsed >= 0)) continue;
+        const win = {
+          name: spec.name,
+          poolType: spec.poolType,
+          percentUsed: Math.min(100, Math.round(match.percentageUsed * 100)),
+          spanSeconds: spec.spanSeconds,
+        };
+        const resetMs = Date.parse(match.gxu?.windowRefreshesAt ?? "");
+        if (Number.isFinite(resetMs)) {
+          win.resetsAt = new Date(resetMs).toISOString();
+        }
+        windows.push(win);
+      }
+      return {
+        ok: true,
+        subscriptionTier: info.subscriptionTier ?? null,
+        windows,
+        fetchedAt,
+      };
+    }
+    if (Array.isArray(item?.errors) && item.errors.length > 0) {
+      throw new Error(`Gemini rejected usage query: ${item.errors[0]?.message || "unknown error"}`);
+    }
+  }
+  throw new Error("Gemini usage reply did not include getUsageInfo.");
+}
+
+async function fetchGeminiUsage(params = {}) {
+  const settings = await getSettings();
+  const rawSlot = String(params.authUser ?? sessionAuthUser ?? settings.authUser ?? "").trim();
+  const authSlot = /^\d+$/.test(rawSlot) ? Number.parseInt(rawSlot, 10) : 0;
+  const cacheKey = String(authSlot);
+  const forceRefresh = Boolean(params.forceRefresh);
+  const now = Date.now();
+  const prevAsked = usageAskedAt.get(cacheKey) || 0;
+  const askedAgain = now - prevAsked < USAGE_ASKED_AGAIN_MS;
+  usageAskedAt.set(cacheKey, now);
+
+  const existing = usageCache.get(cacheKey);
+  if (!forceRefresh && existing) {
+    const age = now - existing.at;
+    if (existing.promise && !existing.snapshot && !existing.failed) {
+      return existing.promise;
+    }
+    if (existing.snapshot && age < USAGE_FRESH_MS) {
+      return { ...existing.snapshot, cached: true };
+    }
+    if (existing.failed && age < (askedAgain ? USAGE_FRESH_MS : USAGE_RETRY_MS)) {
+      return { ...existing.snapshot, cached: true };
+    }
+  }
+
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+  const qs = new URLSearchParams({
+    query_signature: USAGE_QUERY_SIGNATURE,
+    variables: JSON.stringify(USAGE_VARIABLES),
+  });
+  const url = `${base}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${qs}`;
+
+  const entry = { at: now, promise: null, snapshot: null, failed: false };
+  entry.promise = (async () => {
+    try {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), 14_000) : null;
+      let res;
+      try {
+        res = await fetch(url, {
+          method: "GET",
+          credentials: "include",
+          redirect: "manual",
+          headers: {
+            Accept: "application/json",
+            ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+          },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) || res.status === 401 || res.status === 403) {
+        throw new Error("Google session is not signed in or expired in Chrome.");
+      }
+      if (!res.ok) {
+        throw new Error(`Gemini usage endpoint returned HTTP ${res.status}.`);
+      }
+      const text = await res.text();
+      const snapshot = parseGeminiUsagePayload(text, Date.now());
+      entry.snapshot = snapshot;
+      if (snapshot.subscriptionTier) {
+        for (const area of [chrome.storage?.session, chrome.storage?.local]) {
+          if (!area?.get || !area?.set) continue;
+          const prev = await area.get(["subscriptionTierBySlot"]).catch(() => ({}));
+          await area
+            .set({
+              subscriptionTierBySlot: {
+                ...(prev?.subscriptionTierBySlot || {}),
+                [cacheKey]: snapshot.subscriptionTier,
+              },
+            })
+            .catch(() => {});
+        }
+      }
+      return snapshot;
+    } catch (err) {
+      entry.failed = true;
+      const snapshot = {
+        ok: false,
+        windows: [],
+        fetchedAt: Date.now(),
+        error: err instanceof Error ? err.message : String(err),
+      };
+      entry.snapshot = snapshot;
+      return snapshot;
+    }
+  })();
+
+  usageCache.set(cacheKey, entry);
+  return entry.promise;
+}
+
+// --- Direct Same-Origin StreamGenerate Fast-Path (Zero Tabs, True Concurrency) ---
+
+function resolveFastModelConfig(requestedModel) {
+  const raw = String(requestedModel || "").trim().toLowerCase();
+  const wantsMedium = /-thinking-medium$|-medium$/i.test(raw);
+  const wantsThinking = !wantsMedium && (/-thinking(?:-high)?$|-high$|-xhigh$/i.test(raw));
+  const base = raw.replace(/-(?:thinking(?:-(?:high|medium|low))?|high|medium|low|xhigh)$/i, "");
+
+  if (!base || base === "auto" || base === "gemini-auto") {
+    return {
+      hexId: FAST_MODEL_HEX.hydrogen,
+      mode: 6,
+      think: wantsThinking ? 2 : 1,
+      requestedLabel: requestedModel || "Auto",
+    };
+  }
+  if (
+    base === "carbon" ||
+    base === "gemini-4-carbon" ||
+    base === "4-carbon" ||
+    base === "4 carbon" ||
+    base === "argon" ||
+    base === "gemini-4-argon" ||
+    base === "4-argon" ||
+    base === "4 argon" ||
+    base.includes("carbon") ||
+    base.includes("argon") ||
+    base.includes("code & complex")
+  ) {
+    return {
+      hexId: FAST_MODEL_HEX.carbon,
+      mode: 8,
+      think: wantsMedium ? 4 : wantsThinking ? 2 : 1,
+      requestedLabel: requestedModel || "Carbon",
+    };
+  }
+  if (
+    base === "neon" ||
+    base === "gemini-4-neon" ||
+    base === "4-neon" ||
+    base === "4 neon" ||
+    base === "pro" ||
+    base === "gemini-3.1-pro" ||
+    base === "3.1-pro" ||
+    base.includes("neon") ||
+    base.includes("deeper analysis")
+  ) {
+    return {
+      hexId: FAST_MODEL_HEX.neon,
+      mode: 3,
+      think: wantsThinking ? 2 : 1,
+      requestedLabel: requestedModel || "Neon",
+    };
+  }
+  if (
+    base === "hydrogen" ||
+    base === "gemini-4-hydrogen" ||
+    base === "4-hydrogen" ||
+    base === "4 hydrogen" ||
+    base === "fast" ||
+    base === "gemini-3.6-flash" ||
+    base === "gemini-3.8-flash" ||
+    base.includes("hydrogen") ||
+    base.includes("everyday help") ||
+    base.includes("flash")
+  ) {
+    return {
+      hexId: FAST_MODEL_HEX.hydrogen,
+      mode: 1,
+      think: wantsThinking ? 2 : 1,
+      requestedLabel: requestedModel || "Hydrogen",
+    };
+  }
+  throw new Error(`FAST_MODEL_UNSUPPORTED: Model "${requestedModel}" is not mapped for direct StreamGenerate.`);
+}
+
+const inFlightTokenFetches = new Map();
+const activeFastControllers = new Map(); // jobId -> { controller, cancelled: boolean }
+let fastReqIdCounter = 100_000 + Math.floor(Math.random() * 800_000);
+
+function cancelFastGenerateJob(jobId) {
+  const key = typeof jobId === "string" ? jobId.trim() : "";
+  if (!key) return { cancelled: false };
+  const entry = activeFastControllers.get(key);
+  if (!entry) return { cancelled: false };
+  entry.cancelled = true;
+  try {
+    entry.controller.abort();
+  } catch {
+    // ignore
+  }
+  activeFastControllers.delete(key);
+  return { cancelled: true };
+}
+
+function nextFastReqId() {
+  fastReqIdCounter = ((fastReqIdCounter + 100_000) % 9_000_000) + 100_000;
+  return fastReqIdCounter;
+}
+
+function base64ToUint8Array(b64) {
+  const bin = atob(String(b64 || ""));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function invalidateAppTokenCache(authSlot) {
+  const key = String(authSlot);
+  appTokenCache.delete(key);
+  if (chrome.storage?.session?.get && chrome.storage?.session?.set) {
+    void chrome.storage.session
+      .get(["appTokenCache"])
+      .then((prev) => {
+        if (!prev?.appTokenCache || !Object.prototype.hasOwnProperty.call(prev.appTokenCache, key)) return;
+        const next = { ...prev.appTokenCache };
+        delete next[key];
+        return chrome.storage.session.set({ appTokenCache: next });
+      })
+      .catch(() => {});
+  }
+}
+
+async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
+  const key = String(authSlot);
+  const now = Date.now();
+  const cached = appTokenCache.get(key);
+  if (!forceRefresh && cached && now - cached.at < APP_TOKEN_TTL_MS && cached.xsrf) {
+    return cached;
+  }
+
+  // Hydrate session-persisted token across MV3 SW restarts to avoid ~600ms cold GET /app
+  if (!forceRefresh && !cached && chrome.storage?.session?.get) {
+    const stored = await chrome.storage.session.get(["appTokenCache"]).catch(() => ({}));
+    const persisted = stored?.appTokenCache?.[key];
+    if (persisted && now - persisted.at < APP_TOKEN_TTL_MS && persisted.xsrf) {
+      appTokenCache.set(key, persisted);
+      return persisted;
+    }
+  }
+
+  const existingPromise = inFlightTokenFetches.get(key);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const fetchPromise = (async () => {
+    const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller
+      ? setTimeout(
+          () => controller.abort(new Error("FAST_TIMEOUT: Gemini /app bootstrap timed out after 15000ms.")),
+          15_000,
+        )
+      : null;
+    let res;
+    try {
+      res = await fetch(`${base}/app`, {
+        method: "GET",
+        credentials: "include",
+        redirect: "manual",
+        headers: { Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } catch (err) {
+      const reason = controller?.signal?.reason;
+      if (reason instanceof Error) throw reason;
+      if (err && (err.name === "AbortError" || /aborted/i.test(String(err.message || "")))) {
+        throw new Error("FAST_TIMEOUT: Gemini /app bootstrap aborted after 15000ms.");
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (
+      res.type === "opaqueredirect" ||
+      (res.status >= 300 && res.status < 400) ||
+      res.status === 401 ||
+      res.status === 403
+    ) {
+      throw new Error("NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
+    }
+    if (!res.ok) {
+      throw new Error(`FAST_PROTOCOL_MISMATCH: Gemini /app bootstrap returned HTTP ${res.status}.`);
+    }
+    const html = await res.text();
+    const xsrfMatch = SNLM0E_RE.exec(html);
+    if (!xsrfMatch?.[1]) {
+      throw new Error("NEEDS_LOGIN: Could not extract SNlM0e XSRF token from Gemini /app.");
+    }
+    const blMatch = CFB2H_RE.exec(html);
+    const bl = blMatch?.[1] && BL_VALUE_RE.test(blMatch[1]) ? blMatch[1] : cached?.bl || DEFAULT_BL;
+    const entry = { at: Date.now(), xsrf: xsrfMatch[1], bl };
+    appTokenCache.set(key, entry);
+    if (chrome.storage?.session?.set) {
+      const prev = await chrome.storage.session.get(["appTokenCache"]).catch(() => ({}));
+      await chrome.storage.session
+        .set({ appTokenCache: { ...(prev?.appTokenCache || {}), [key]: entry } })
+        .catch(() => {});
+    }
+    return entry;
+  })();
+
+  inFlightTokenFetches.set(key, fetchPromise);
+  try {
+    return await fetchPromise;
+  } finally {
+    if (inFlightTokenFetches.get(key) === fetchPromise) {
+      inFlightTokenFetches.delete(key);
+    }
+  }
+}
+
+async function uploadFastAttachment(authSlot, file, timeoutMs = 30_000, parentSignal = null) {
+  if (!file || typeof file.base64 !== "string" || !file.name) {
+    throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment payload.");
+  }
+  const bytes = base64ToUint8Array(file.base64);
+  const blob = new Blob([bytes], { type: file.mimeType || "application/octet-stream" });
+  const form = new FormData();
+  form.append("file", blob, file.name);
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onParentAbort = () =>
+    controller?.abort(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else if (typeof parentSignal.addEventListener === "function") {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = controller
+    ? setTimeout(
+        () => controller.abort(new Error(`UPLOAD_TIMEOUT: Attachment "${file.name}" upload exceeded ${timeoutMs}ms.`)),
+        timeoutMs,
+      )
+    : null;
+  try {
+    const res = await fetch("https://content-push.googleapis.com/upload/", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        "Push-ID": "feeds/mcudyrk2a4khkz",
+        ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+      },
+      body: form,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (res.status === 401 || res.status === 403) {
+      throw new Error("NEEDS_LOGIN: Google session rejected attachment upload.");
+    }
+    if (!res.ok) {
+      throw new Error(`FAST_UPLOAD_FALLBACK: content-push returned HTTP ${res.status}.`);
+    }
+    const uploadPath = (await res.text()).trim();
+    if (!uploadPath.startsWith("/contrib_service/")) {
+      throw new Error(`FAST_UPLOAD_FALLBACK: Unexpected content-push response (${uploadPath.slice(0, 80)}).`);
+    }
+    return {
+      uploadPath,
+      name: file.name,
+      mimeType: file.mimeType || "application/octet-stream",
+    };
+  } catch (err) {
+    if (parentSignal?.aborted) {
+      throw err;
+    }
+    const reason = controller?.signal?.reason;
+    const reasonMsg =
+      reason instanceof Error ? reason.message : typeof reason === "string" && reason ? reason : "";
+    const msg = reasonMsg || (err instanceof Error ? err.message : String(err));
+    if (msg.startsWith("NEEDS_LOGIN:") || msg.startsWith("FAST_UPLOAD_FALLBACK:")) {
+      throw new Error(msg);
+    }
+    throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+function getJspbField(container, index) {
+  if (!Array.isArray(container) || container.length === 0) return null;
+  let value = index >= 0 && index < container.length ? container[index] : null;
+  const isEmpty =
+    value == null ||
+    (Array.isArray(value) && value.length === 0) ||
+    (typeof value === "object" && !Array.isArray(value));
+  if (isEmpty) {
+    const tail = container[container.length - 1];
+    if (tail && typeof tail === "object" && !Array.isArray(tail)) {
+      value = tail[String(index + 1)] ?? null;
+    } else {
+      value = null;
+    }
+  }
+  if (value == null || (Array.isArray(value) && value.length === 0)) return null;
+  return value;
+}
+
+function extractDomainSafe(rawUrl) {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    return "";
+  }
+}
+
+function extractRichSourcesFromCandidate(candidate) {
+  const richBlock = candidate?.[12];
+  const groups = getJspbField(richBlock, 43);
+  if (!Array.isArray(groups)) return [];
+  const byId = new Map();
+  for (const group of groups) {
+    const marker = group?.[0]?.[0];
+    const entries = group?.[1];
+    if (typeof marker !== "string" || !Array.isArray(entries)) continue;
+    const bracket = marker.match(/\[cite:\s*([\d,\s]+)\]/);
+    const nums = (bracket ? bracket[1] : marker).match(/\d+/g) || [];
+    for (let i = 0; i < Math.min(nums.length, entries.length); i++) {
+      const id = Number.parseInt(nums[i], 10);
+      if (byId.has(id)) continue;
+      const meta = entries[i]?.[3]?.[0];
+      const url = typeof meta?.[1] === "string" ? meta[1].trim() : "";
+      if (!/^https?:\/\//i.test(url)) continue;
+      const title = typeof meta?.[2] === "string" && meta[2].trim() ? meta[2].trim() : extractDomainSafe(url) || url;
+      byId.set(id, { id, title, url, domain: extractDomainSafe(url) });
+    }
+  }
+  const seenUrls = new Set();
+  const ordered = [];
+  for (const [, src] of Array.from(byId.entries()).sort((a, b) => a[0] - b[0])) {
+    if (seenUrls.has(src.url)) continue;
+    seenUrls.add(src.url);
+    ordered.push({ title: src.title, url: src.url, domain: src.domain });
+  }
+  return ordered;
+}
+
+function extractRichGeneratedImagesFromCandidate(candidate) {
+  const richBlock = candidate?.[12];
+  const genContainer = getJspbField(richBlock, 7);
+  const items = Array.isArray(genContainer?.[0]) ? genContainer[0] : [];
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const url = item?.[0]?.[3]?.[3];
+    if (typeof url !== "string" || !/^https?:\/\//i.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    const alt = typeof item?.[0]?.[3]?.[2] === "string" ? item[0][3][2] : "";
+    const imageId = typeof item?.[1]?.[0] === "string" ? item[1][0] : "";
+    out.push({ url, alt, imageId });
+  }
+  return out;
+}
+
+function uint8ArrayToBase64(bytes) {
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+async function fetchGeneratedImagesZeroTab(rawImages, parentSignal = null) {
+  if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
+  const limited = rawImages.slice(0, 4);
+  return Promise.all(
+    limited.map(async (img) => {
+      try {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const onParentAbort = () => controller?.abort();
+        if (parentSignal) {
+          if (parentSignal.aborted) controller?.abort();
+          else if (typeof parentSignal.addEventListener === "function") {
+            parentSignal.addEventListener("abort", onParentAbort, { once: true });
+          }
+        }
+        const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
+        let res;
+        try {
+          res = await fetch(img.url, {
+            method: "GET",
+            credentials: "include",
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+        } finally {
+          if (timer) clearTimeout(timer);
+          if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+            parentSignal.removeEventListener("abort", onParentAbort);
+          }
+        }
+        if (!res.ok) {
+          return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: `HTTP ${res.status}` };
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) {
+          return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: "image_size_out_of_bounds" };
+        }
+        const ct = (res.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
+        return {
+          url: img.url,
+          alt: img.alt || undefined,
+          width: 0,
+          height: 0,
+          ...(ct.startsWith("image/") ? { mimeType: ct } : {}),
+          base64: uint8ArrayToBase64(buf),
+        };
+      } catch (err) {
+        return {
+          url: img.url,
+          alt: img.alt || undefined,
+          width: 0,
+          height: 0,
+          extractionError: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }),
+  );
+}
+
+function classifyModelTierRank(label) {
+  const s = String(label || "").toLowerCase();
+  if (s.includes("carbon") || s.includes("argon")) return 3;
+  if (s.includes("neon") || s.includes("pro")) return 2;
+  if (s.includes("hydrogen") || s.includes("fast")) return 1;
+  if (s.includes("flash-lite") || s.includes("flash lite")) return 0;
+  return -1;
+}
+
+function detectModelDowngrade(mc, reportedModel) {
+  if (!reportedModel || mc.mode === 6) return false;
+  const reqRank = mc.mode === 8 ? 3 : mc.mode === 3 ? 2 : mc.mode === 1 ? 1 : -1;
+  const repRank = classifyModelTierRank(reportedModel);
+  return reqRank > 0 && repRank >= 0 && repRank < reqRank;
+}
+
+function extractDeepResearchPlanFromCandidate(candidate) {
+  if (!Array.isArray(candidate)) return null;
+  const richBlock = candidate[12];
+  // Location A: candidate[12] field 56 (AHd directly, per U1d)
+  let ahd = getJspbField(richBlock, 55);
+  if (!Array.isArray(ahd)) ahd = null;
+  // Location B: candidate[12] field 28 (zHd) -> field 1 (AHd)
+  if (!ahd) {
+    const zhd = getJspbField(richBlock, 27);
+    if (Array.isArray(zhd?.[0])) ahd = zhd[0];
+  }
+  // Location C: candidate field 56 (AHd)
+  if (!ahd) {
+    const direct = getJspbField(candidate, 55);
+    if (Array.isArray(direct)) ahd = direct;
+  }
+  // Location D: scan attachment wrapper list inside richBlock (_.uI oneof field 28 -> zHd[0])
+  if (!ahd && Array.isArray(richBlock)) {
+    for (let i = 0; i < richBlock.length && !ahd; i++) {
+      const slot = richBlock[i];
+      if (!Array.isArray(slot)) continue;
+      for (const item of slot) {
+        if (!Array.isArray(item)) continue;
+        const zhd = getJspbField(item, 27);
+        if (Array.isArray(zhd?.[0])) {
+          ahd = zhd[0];
+          break;
+        }
+      }
+    }
+  }
+  if (!Array.isArray(ahd)) {
+    // Fallback: if Google emits the canonical deep_research_confirmation_content placeholder without parsed AHd
+    const textJoined = Array.isArray(candidate[1]) ? candidate[1].filter((t) => typeof t === "string").join("\n") : "";
+    if (/googleusercontent\.com\/deep_research_confirmation_content\/\d+/i.test(textJoined)) {
+      return {
+        title: "Deep Research Plan",
+        steps: [],
+        confirmLabel: "Start research",
+        confirmQuery: "Start research",
+      };
+    }
+    return null;
+  }
+
+  const title = typeof ahd[0] === "string" ? ahd[0].trim() : "";
+  const rawSteps = Array.isArray(ahd[1]) ? ahd[1] : [];
+  const steps = [];
+  for (const s of rawSteps) {
+    if (!Array.isArray(s)) continue;
+    const displayName = typeof s[1] === "string" ? s[1].trim() : "";
+    const description = typeof s[2] === "string" ? s[2].trim() : "";
+    if (displayName || description) {
+      steps.push({
+        type: typeof s[0] === "number" ? s[0] : 0,
+        displayName,
+        description,
+      });
+    }
+  }
+  const timeEstimation = typeof ahd[2] === "string" ? ahd[2].trim() : "";
+  const confirmRaw = Array.isArray(ahd[3]) ? ahd[3] : null;
+  const confirmLabel = typeof confirmRaw?.[0] === "string" ? confirmRaw[0].trim() : "";
+  const confirmAction = Array.isArray(confirmRaw?.[1]) ? confirmRaw[1] : null;
+  const confirmQuery =
+    (typeof confirmAction?.[3] === "string" && confirmAction[3].trim()) ||
+    confirmLabel ||
+    "";
+  if (!confirmLabel && !confirmQuery && steps.length === 0) return null;
+
+  return {
+    title,
+    steps,
+    ...(timeEstimation ? { timeEstimation } : {}),
+    confirmLabel: confirmLabel || "Start research",
+    confirmQuery: confirmQuery || "Start research",
+  };
+}
+
+function formatResearchPlanMarkdown(plan, fallbackText = "") {
+  if (!plan) return fallbackText;
+  const lines = [];
+  if (plan.title) lines.push(`## ${plan.title}`);
+  if (plan.steps && plan.steps.length > 0) {
+    plan.steps.forEach((step, idx) => {
+      const head = step.displayName ? `**${step.displayName}**` : `Step ${idx + 1}`;
+      const body = step.description ? `: ${step.description}` : "";
+      lines.push(`${idx + 1}. ${head}${body}`);
+    });
+  }
+  if (plan.timeEstimation) {
+    lines.push("", `_${plan.timeEstimation}_`);
+  }
+  const formatted = lines.join("\n").trim();
+  return formatted || fallbackText;
+}
+
+function extractUrlsFromDeepNested(node, out, seen, depth = 0) {
+  if (depth > 8 || !node || out.length >= 40) return;
+  if (Array.isArray(node)) {
+    // Check common [url, title] or [_, url, title] shapes used by Deep Research URL_SOURCE
+    for (let i = 0; i < node.length; i++) {
+      const v = node[i];
+      if (typeof v === "string" && /^https?:\/\//i.test(v)) {
+        const cleanUrl = v.trim();
+        if (!seen.has(cleanUrl) && !/(?:^|\.)googleusercontent\.com$/i.test(extractDomainSafe(cleanUrl))) {
+          const maybeTitle =
+            (typeof node[i + 1] === "string" && node[i + 1].trim() && !/^https?:\/\//i.test(node[i + 1])
+              ? node[i + 1].trim()
+              : typeof node[i - 1] === "string" && node[i - 1].trim() && !/^https?:\/\//i.test(node[i - 1])
+                ? node[i - 1].trim()
+                : extractDomainSafe(cleanUrl)) || cleanUrl;
+          seen.add(cleanUrl);
+          out.push({ title: maybeTitle, url: cleanUrl, domain: extractDomainSafe(cleanUrl) });
+        }
+      } else if (v && typeof v === "object") {
+        extractUrlsFromDeepNested(v, out, seen, depth + 1);
+      }
+    }
+  } else if (typeof node === "object") {
+    for (const v of Object.values(node)) {
+      if (v && typeof v === "object") extractUrlsFromDeepNested(v, out, seen, depth + 1);
+    }
+  }
+}
+
+function extractArtifactFromUu(u) {
+  if (!Array.isArray(u)) return null;
+  const artifactId = typeof u[0] === "string" ? u[0].trim() : "";
+  const title = typeof u[2] === "string" ? u[2].trim() : "";
+  const fallbackText = typeof u[4] === "string" ? u[4] : "";
+  const typeNum = typeof u[10] === "number" ? u[10] : 0;
+
+  const docImmersive = getJspbField(u, 13); // field 14: _.JId [text, attachments, structuredContent, _, language]
+  const codeImmersive = getJspbField(u, 14); // field 15: EId [code, language, ...]
+  const drImmersive = getJspbField(u, 17); // field 18: _.QId [text, attachments, language, structuredContent]
+
+  let kind = "unknown";
+  let text = "";
+  let language = "";
+  const sources = [];
+  const seenUrls = new Set();
+
+  if (Array.isArray(drImmersive)) {
+    kind = "deep_research";
+    text = typeof drImmersive[0] === "string" ? drImmersive[0] : fallbackText;
+    language = typeof drImmersive[2] === "string" ? drImmersive[2].trim() : "";
+    if (drImmersive[1]) extractUrlsFromDeepNested(drImmersive[1], sources, seenUrls);
+  } else if (Array.isArray(codeImmersive)) {
+    kind = "code";
+    text = typeof codeImmersive[0] === "string" ? codeImmersive[0] : fallbackText;
+    language = typeof codeImmersive[1] === "string" ? codeImmersive[1].trim() : "";
+  } else if (Array.isArray(docImmersive)) {
+    kind = "doc";
+    text = typeof docImmersive[0] === "string" ? docImmersive[0] : fallbackText;
+    language = typeof docImmersive[4] === "string" ? docImmersive[4].trim() : "";
+    if (docImmersive[1]) extractUrlsFromDeepNested(docImmersive[1], sources, seenUrls);
+  } else {
+    if (typeNum === 3) kind = "deep_research";
+    else if (typeNum === 2) kind = "code";
+    else if (typeNum === 1) kind = "doc";
+    text = fallbackText;
+    if (u[5]) extractUrlsFromDeepNested(u[5], sources, seenUrls);
+  }
+
+  if (!artifactId && !title && !text) return null;
+  return {
+    ...(artifactId ? { artifactId } : {}),
+    kind,
+    title: title || (kind === "deep_research" ? "Deep Research Report" : "Canvas"),
+    text,
+    ...(language ? { language } : {}),
+    ...(sources.length > 0 ? { sources } : {}),
+  };
+}
+
+function extractArtifactsFromCandidate(candidate) {
+  if (!Array.isArray(candidate)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const fieldIdx of [30, 41]) {
+    const arr = getJspbField(candidate, fieldIdx);
+    if (!Array.isArray(arr)) continue;
+    for (const item of arr) {
+      const parsed = extractArtifactFromUu(item);
+      if (!parsed) continue;
+      const key = parsed.artifactId || `${parsed.kind}:${parsed.title}:${parsed.text.length}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(parsed);
+    }
+  }
+  return out;
+}
+
+function createStreamParseState() {
+  return {
+    bestText: "",
+    bestThoughts: "",
+    reportedModel: null,
+    sources: [],
+    generatedImages: [],
+    researchPlan: null,
+    artifacts: [],
+    cid: null,
+    rid: null,
+    rcid: null,
+    failureReply: false,
+    xsrfError: false,
+    quotaError: false,
+    totalBytes: 0,
+  };
+}
+
+function consumeStreamGenerateLine(rawLine, state) {
+  const line = String(rawLine || "").trim();
+  if (!line.startsWith("[[")) return;
+  let rows;
+  try {
+    rows = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!Array.isArray(rows)) return;
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 3) continue;
+    if (row[0] === "er") {
+      const serializedRow = JSON.stringify(row);
+      if (/xsrf|48448350/i.test(serializedRow)) state.xsrfError = true;
+      if (/\b(?:1037|1050)\b|quota|rate.?limit|usage.?limit/i.test(serializedRow)) {
+        state.quotaError = true;
+      }
+      continue;
+    }
+    if (row[0] !== "wrb.fr" || typeof row[2] !== "string") continue;
+    let inner;
+    try {
+      inner = JSON.parse(row[2]);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(inner)) continue;
+
+    if (inner.length > 1 && Array.isArray(inner[1])) {
+      if (typeof inner[1][0] === "string" && inner[1][0]) state.cid = inner[1][0];
+      if (typeof inner[1][1] === "string" && inner[1][1]) state.rid = inner[1][1];
+    }
+    if (inner.length > 31 && inner[31] != null && typeof inner[31] !== "boolean") {
+      state.failureReply = true;
+    }
+    for (let i = 0; i + 3 < inner.length; i++) {
+      const hex = inner[i];
+      const name = inner[i + 3];
+      if (
+        typeof hex === "string" &&
+        /^[0-9a-f]{16}$/.test(hex) &&
+        inner[i + 1] === null &&
+        inner[i + 2] === null &&
+        typeof name === "string" &&
+        name.trim().length > 0
+      ) {
+        state.reportedModel = name.trim();
+      }
+    }
+    if (inner.length > 4 && Array.isArray(inner[4])) {
+      for (const candidate of inner[4]) {
+        if (!Array.isArray(candidate)) continue;
+        if (typeof candidate[0] === "string" && candidate[0].startsWith("rc_")) {
+          state.rcid = candidate[0];
+        }
+        if (Array.isArray(candidate[1])) {
+          for (const t of candidate[1]) {
+            if (typeof t === "string" && t.trim().length > 0) {
+              const stripped = t.replace(FAST_ARTIFACTS_URL_RE, "").trim();
+              if (stripped.length > 0 || !state.bestText) {
+                state.bestText = t;
+              }
+            }
+          }
+        }
+        const thoughtNode = candidate[37]?.[0]?.[0];
+        if (typeof thoughtNode === "string" && thoughtNode.length > state.bestThoughts.length) {
+          state.bestThoughts = thoughtNode;
+        }
+        const frameSources = extractRichSourcesFromCandidate(candidate);
+        if (frameSources.length >= state.sources.length && frameSources.length > 0) {
+          state.sources = frameSources;
+        }
+        const frameImages = extractRichGeneratedImagesFromCandidate(candidate);
+        if (frameImages.length >= state.generatedImages.length && frameImages.length > 0) {
+          state.generatedImages = frameImages;
+        }
+        const framePlan = extractDeepResearchPlanFromCandidate(candidate);
+        if (framePlan) {
+          state.researchPlan = framePlan;
+        }
+        const frameArtifacts = extractArtifactsFromCandidate(candidate);
+        if (frameArtifacts.length > 0) {
+          // Keep the richest/latest version of each artifact
+          const byKey = new Map();
+          for (const prev of state.artifacts) {
+            byKey.set(prev.artifactId || `${prev.kind}:${prev.title}`, prev);
+          }
+          for (const next of frameArtifacts) {
+            const k = next.artifactId || `${next.kind}:${next.title}`;
+            const prev = byKey.get(k);
+            if (!prev || (next.text?.length || 0) >= (prev.text?.length || 0)) {
+              byKey.set(k, next);
+            }
+          }
+          state.artifacts = Array.from(byKey.values());
+        }
+      }
+    }
+  }
+}
+
+function extractMarkdownLinksAsSources(text, existingSources) {
+  const sources = Array.isArray(existingSources) ? [...existingSources] : [];
+  const seen = new Set(sources.map((s) => s.url));
+  const linkRe = /(?<!!)\[([^\]\n]{1,180})\]\((https?:\/\/[^\s)<>"]+)\)/g;
+  let match;
+  while ((match = linkRe.exec(text)) !== null) {
+    const title = match[1].replace(/\s+/g, " ").trim();
+    const url = match[2].replace(/[.,;:!?]+$/, "").trim();
+    if (!url || seen.has(url)) continue;
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+      if (/(?:^|\.)googleusercontent\.com$/i.test(parsed.hostname)) continue;
+      seen.add(url);
+      sources.push({
+        title: title || parsed.hostname,
+        url,
+        domain: parsed.hostname.replace(/^www\./, ""),
+      });
+    } catch {
+      // ignore invalid URLs
+    }
+    if (sources.length >= 25) break;
+  }
+  return sources;
+}
+
+function mergeUniqueSources(...lists) {
+  const seen = new Set();
+  const out = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const src of list) {
+      if (!src?.url || seen.has(src.url)) continue;
+      seen.add(src.url);
+      out.push(src);
+    }
+  }
+  return out;
+}
+
+function finalizeStreamParseState(state) {
+  const cleanText = state.bestText.replace(FAST_ARTIFACTS_URL_RE, "").trim();
+  const artifacts = Array.isArray(state.artifacts) ? state.artifacts : [];
+  const artifactSources = artifacts.flatMap((a) => a.sources || []);
+  const drArtifact = artifacts.find((a) => a.kind === "deep_research" && a.text?.trim());
+  const canvasArtifact = artifacts.find((a) => (a.kind === "doc" || a.kind === "code") && a.text?.trim());
+  const primaryText = drArtifact?.text?.trim() || canvasArtifact?.text?.trim() || cleanText;
+  const sources = extractMarkdownLinksAsSources(
+    primaryText,
+    mergeUniqueSources(state.sources, artifactSources),
+  );
+  return {
+    text: primaryText,
+    rawReplyText: cleanText,
+    thoughts: state.bestThoughts.trim(),
+    reportedModel: state.reportedModel,
+    sources,
+    generatedImages: state.generatedImages,
+    researchPlan: state.researchPlan || null,
+    artifacts,
+    ...(canvasArtifact
+      ? {
+          canvas: {
+            title: canvasArtifact.title,
+            content: canvasArtifact.text,
+            ...(canvasArtifact.language ? { language: canvasArtifact.language } : {}),
+          },
+        }
+      : {}),
+    cid: state.cid,
+    rid: state.rid,
+    rcid: state.rcid,
+    failureReply: state.failureReply,
+    xsrfError: state.xsrfError,
+    quotaError: state.quotaError,
+    totalBytes: state.totalBytes,
+  };
+}
+
+function parseStreamGenerateFrames(raw, state = createStreamParseState()) {
+  const str = String(raw || "");
+  state.totalBytes = str.length;
+  for (const rawLine of str.split("\n")) {
+    consumeStreamGenerateLine(rawLine, state);
+  }
+  return finalizeStreamParseState(state);
+}
+
+async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, onChunkProgress, state = createStreamParseState()) {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const rawBody = await res.text();
+    return parseStreamGenerateFrames(rawBody, state);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let lineBuffer = "";
+  let idleTimer = null;
+  let lastProgressAt = 0;
+  let reportedCid = null;
+  const startedAt = Date.now();
+  const buildProgressPayload = (now) => {
+    const cleanCid = normalizeConversationId(state.cid) || undefined;
+    return {
+      stage:
+        state.bestText.length > 0
+          ? "streaming"
+          : state.bestThoughts.length > 0
+            ? "thinking"
+            : "waiting",
+      textChars: state.bestText.length,
+      thoughtChars: state.bestThoughts.length,
+      elapsedMs: now - startedAt,
+      ...(cleanCid ? { cid: cleanCid } : {}),
+    };
+  };
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (controller && idleTimeoutMs > 0) {
+      idleTimer = setTimeout(() => {
+        controller.abort(
+          new Error(`STREAM_IDLE_TIMEOUT: No stream chunks received for ${idleTimeoutMs}ms.`),
+        );
+      }, idleTimeoutMs);
+    }
+  };
+  armIdle();
+  const heartbeatTimer =
+    onChunkProgress && typeof setInterval === "function"
+      ? setInterval(() => {
+          const now = Date.now();
+          if (now - lastProgressAt >= 18_000) {
+            lastProgressAt = now;
+            onChunkProgress(buildProgressPayload(now));
+          }
+        }, 20_000)
+      : null;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      armIdle();
+      if (value) {
+        state.totalBytes += value.byteLength ?? value.length ?? 0;
+        lineBuffer += decoder.decode(value, { stream: true });
+        let nlIdx;
+        while ((nlIdx = lineBuffer.indexOf("\n")) !== -1) {
+          const line = lineBuffer.slice(0, nlIdx);
+          lineBuffer = lineBuffer.slice(nlIdx + 1);
+          consumeStreamGenerateLine(line, state);
+        }
+        const now = Date.now();
+        const currentCid = normalizeConversationId(state.cid);
+        const cidJustDiscovered = Boolean(currentCid && currentCid !== reportedCid);
+        if (onChunkProgress && (cidJustDiscovered || now - lastProgressAt >= 2_500)) {
+          if (currentCid) reportedCid = currentCid;
+          lastProgressAt = now;
+          onChunkProgress(buildProgressPayload(now));
+        }
+      }
+    }
+    lineBuffer += decoder.decode();
+    if (lineBuffer) {
+      for (const tail of lineBuffer.split("\n")) {
+        consumeStreamGenerateLine(tail, state);
+      }
+    }
+    return finalizeStreamParseState(state);
+  } catch (err) {
+    if (lineBuffer) consumeStreamGenerateLine(lineBuffer, state);
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore cancel errors
+    }
+    throw err;
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+  }
+}
+
+async function batchExecute(authSlot, rpcs) {
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+  const rpcIds = Array.from(new Set(rpcs.map((r) => r.rpcid))).join(",");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+    const reqId = nextFastReqId();
+    const url = `${base}/_/BardChatUi/data/batchexecute?rpcids=${encodeURIComponent(rpcIds)}&source-path=%2Fapp&bl=${encodeURIComponent(tokens.bl)}&hl=en&_reqid=${reqId}&rt=c`;
+    const envelope = [rpcs.map((r) => [r.rpcid, r.payload, null, r.identifier || "generic"])];
+    const form = new URLSearchParams({ "f.req": JSON.stringify(envelope), at: tokens.xsrf });
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
+    let res;
+    let text = "";
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        credentials: "include",
+        redirect: "manual",
+        headers: {
+          Accept: "*/*",
+          "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+          "X-Same-Domain": "1",
+          "x-goog-ext-525001261-jspb": BATCH_EXEC_MODEL_HEADER,
+          "x-goog-ext-73010989-jspb": "[0]",
+          ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+        },
+        body: form.toString(),
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+      if (
+        res.type === "opaqueredirect" ||
+        (res.status >= 300 && res.status < 400) ||
+        res.status === 401 ||
+        res.status === 403
+      ) {
+        invalidateAppTokenCache(authSlot);
+        throw new Error("NEEDS_LOGIN: Google session expired during batchexecute.");
+      }
+      text = await res.text();
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (res.status === 400 && attempt === 0) {
+      invalidateAppTokenCache(authSlot);
+      continue;
+    }
+    if (!res.ok) {
+      const snippet = text.replace(/\s+/g, " ").trim().slice(0, 180);
+      throw new Error(`batchexecute(${rpcIds}) returned HTTP ${res.status}${snippet ? `: ${snippet}` : "."}`);
+    }
+    const parts = [];
+    for (const rawLine of text.split("\n")) {
+      const line = rawLine.trim();
+      if (!line.startsWith("[[")) continue;
+      let rows;
+      try {
+        rows = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        const identifier = row[row.length - 1];
+        if (row[0] === "er") {
+          parts.push({
+            rpcid: rpcs.some((rpc) => rpc.rpcid === row[1]) ? row[1] : undefined,
+            identifier: rpcs.some((rpc) => rpc.identifier === identifier) ? identifier : undefined,
+            error: JSON.stringify(row),
+          });
+          continue;
+        }
+        if (row[0] !== "wrb.fr") continue;
+        if (row[5]?.[0] === 7) {
+          throw new Error("NEEDS_LOGIN: batchexecute rejected session (code 7).");
+        }
+        if (Array.isArray(row[5]) && row[5].length > 0) {
+          parts.push({ rpcid: row[1], identifier, error: JSON.stringify(row[5]), errorCode: row[5][0] });
+          continue;
+        }
+        if (row[2] !== null && typeof row[2] !== "string") continue;
+        try {
+          parts.push({ rpcid: row[1], identifier, body: row[2] === null ? null : JSON.parse(row[2]) });
+        } catch {
+          // ignore malformed inner JSON
+        }
+      }
+    }
+    if (attempt === 0 && parts.some((part) => part.error && /xsrf|48448350/i.test(part.error))) {
+      invalidateAppTokenCache(authSlot);
+      continue;
+    }
+    return parts;
+  }
+  throw new Error(`batchexecute(${rpcIds}) exhausted XSRF retry.`);
+}
+
+async function resolveEffectiveAuthSlot(params = {}) {
+  const settings = await getSettings();
+  const rawSlot = String(params.authUser ?? settings.authUser ?? "").trim();
+  return /^\d+$/.test(rawSlot) ? Number.parseInt(rawSlot, 10) : 0;
+}
+
+async function fastListModels(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const key = String(authSlot);
+  const cached = dynamicModelCache.get(key);
+  if (!params.forceRefresh && cached && Date.now() - cached.at < DYNAMIC_MODEL_TTL_MS) {
+    return cached.result;
+  }
+  const parts = await batchExecute(authSlot, [{ rpcid: "otAQ7b", payload: "[]" }]);
+  const body = parts.find((p) => p.rpcid === "otAQ7b")?.body;
+  const rawModels = Array.isArray(body?.[15]) ? body[15] : [];
+  const models = [];
+  const seen = new Set();
+  for (const ml of rawModels) {
+    if (!Array.isArray(ml)) continue;
+    const hexId = typeof ml[0] === "string" ? ml[0].trim() : "";
+    const displayName = typeof ml[1] === "string" ? ml[1].trim() : "";
+    const description = typeof ml[2] === "string" ? ml[2].trim() : "";
+    const versioned = typeof ml[11] === "string" ? ml[11].trim() : "";
+    const label = versioned || displayName || hexId;
+    if (!label || seen.has(label.toLowerCase())) continue;
+    seen.add(label.toLowerCase());
+    // Dynamically refresh FAST_MODEL_HEX when Google rotates model hex IDs
+    if (/^[0-9a-f]{16}$/.test(hexId)) {
+      const hay = `${label} ${displayName} ${description}`.toLowerCase();
+      if (hay.includes("carbon")) FAST_MODEL_HEX.carbon = hexId;
+      else if (hay.includes("neon")) FAST_MODEL_HEX.neon = hexId;
+      else if (hay.includes("hydrogen")) FAST_MODEL_HEX.hydrogen = hexId;
+    }
+    models.push({
+      label,
+      ...(description ? { description } : {}),
+      selected: false,
+      disabled: false,
+    });
+  }
+  if (models.length === 0) {
+    throw new Error("FAST_MODELS_EMPTY: otAQ7b returned no models.");
+  }
+  const result = { currentModel: null, models };
+  dynamicModelCache.set(key, { at: Date.now(), result });
+  return result;
+}
+
+async function fastListGems(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const includeHidden = Boolean(params.includeHidden);
+  const parts = await batchExecute(authSlot, [
+    { rpcid: "CNgdBe", payload: includeHidden ? '[4,["en"],0]' : '[3,["en"],0]', identifier: "system" },
+    { rpcid: "CNgdBe", payload: '[2,["en"],0]', identifier: "custom" },
+  ]);
+  const gems = [];
+  const seen = new Set();
+  for (const part of parts) {
+    if (part.rpcid !== "CNgdBe") continue;
+    const predefined = part.identifier === "system";
+    const list = Array.isArray(part.body?.[2]) ? part.body[2] : [];
+    for (const g of list) {
+      if (!Array.isArray(g) || typeof g[0] !== "string" || !g[0]) continue;
+      if (seen.has(g[0])) continue;
+      seen.add(g[0]);
+      const name = typeof g[1]?.[0] === "string" ? g[1][0].trim() : g[0];
+      const description = typeof g[1]?.[1] === "string" ? g[1][1].trim() : "";
+      const prompt = typeof g[2]?.[0] === "string" ? g[2][0] : null;
+      gems.push({
+        id: g[0],
+        name,
+        ...(description ? { description } : {}),
+        ...(prompt ? { prompt } : {}),
+        predefined,
+      });
+    }
+  }
+  return { gems };
+}
+
+async function fastListNotebooks(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const parts = await batchExecute(authSlot, [{ rpcid: "NXpLKc", payload: "[]", identifier: "generic" }]);
+  const errPart = parts.find((p) => p.rpcid === "NXpLKc" && p.error) || parts.find((p) => p.error);
+  const okPart = parts.find((p) => p.rpcid === "NXpLKc" && !p.error);
+  if (!okPart && errPart) {
+    throw new Error(`FAST_NOTEBOOKS_FAILED: ${errPart.error}`);
+  }
+  const rawList = Array.isArray(okPart?.body?.[0]) ? okPart.body[0] : [];
+  const notebooks = [];
+  for (const item of rawList) {
+    if (!Array.isArray(item) || typeof item[0] !== "string" || !item[0].trim()) continue;
+    const id = item[0].trim();
+    const displayName =
+      typeof item[1] === "string" && item[1].trim() ? item[1].trim() : "Untitled notebook";
+    const tsSec = Array.isArray(item[2]) && typeof item[2][0] === "number" ? item[2][0] : null;
+    const updatedAt = tsSec ? new Date(tsSec * 1000).toISOString() : undefined;
+    const sourceCount = typeof item[3] === "number" ? item[3] : undefined;
+    notebooks.push({
+      id,
+      displayName,
+      ...(updatedAt ? { updatedAt } : {}),
+      ...(sourceCount !== undefined ? { sourceCount } : {}),
+    });
+  }
+  return { notebooks };
+}
+
+function parseProtoTimestampIso(ts) {
+  if (!Array.isArray(ts) || ts.length === 0) return undefined;
+  const sec = Number(ts[0]);
+  if (!Number.isFinite(sec) || sec <= 0) return undefined;
+  const nanos = Number(ts[1]) || 0;
+  const d = new Date(sec * 1000 + Math.floor(nanos / 1e6));
+  return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+}
+
+function parseProtoDateIso(dt) {
+  if (!Array.isArray(dt) || dt.length < 3) return undefined;
+  const [y, m, d] = dt.map((n) => Number(n));
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d) || m < 1 || m > 12 || d < 1 || d > 31) {
+    return undefined;
+  }
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function parseScheduledTaskRejection(errObj) {
+  if (!Array.isArray(errObj)) return null;
+  if (errObj[0]) return "Task schedule time must be in the future.";
+  if (errObj[1] != null) return "Task is scheduled too frequently; please select a lower frequency.";
+  const limit = Array.isArray(errObj[2]) ? errObj[2][0] : undefined;
+  if (typeof limit === "number" && limit > 0) {
+    return `Active scheduled task limit (${limit}) reached on this Google account.`;
+  }
+  return null;
+}
+
+function resolveTaskModelId(modelInput) {
+  if (typeof modelInput !== "string" || !modelInput.trim()) return undefined;
+  const raw = modelInput.trim();
+  if (/^[0-9a-f]{12,32}$/i.test(raw)) return raw;
+  const lower = raw.toLowerCase();
+  if (lower.includes("carbon") || lower === "pro" || lower.includes("3.1 pro")) return FAST_MODEL_HEX.carbon;
+  if (lower.includes("neon") || lower.includes("thinking")) return FAST_MODEL_HEX.neon;
+  if (lower.includes("hydrogen") || lower === "fast") return FAST_MODEL_HEX.hydrogen;
+  if (lower.includes("flash-lite") || lower.includes("flash lite")) return FAST_MODEL_HEX.flashLite;
+  return undefined;
+}
+
+function getLocalIsoWeekday() {
+  const day = new Date().getDay();
+  return day === 0 ? 7 : day; // 1=Mon..7=Sun
+}
+
+function parseScheduledTaskRecord(raw) {
+  if (!Array.isArray(raw)) return null;
+  // _.YPd: field 1=id, field 2=_.BBb spec, field 3=nQd status/timestamps, field 4=debugInfo
+  const id = typeof raw[0] === "string" ? raw[0].trim() : "";
+  const spec = Array.isArray(raw[1]) ? raw[1] : null;
+  const promptObj = Array.isArray(spec?.[0]) ? spec[0] : null;
+  const prompt = typeof promptObj?.[0] === "string" ? promptObj[0] : "";
+  const title =
+    (typeof promptObj?.[2] === "string" && promptObj[2].trim()) ||
+    (typeof promptObj?.[1] === "string" && promptObj[1].trim()) ||
+    (prompt ? prompt.slice(0, 80) : id);
+  const schedList = Array.isArray(spec?.[2]) ? spec[2] : [];
+  const firstSched = Array.isArray(schedList[0]) ? schedList[0] : null;
+  const timesRaw = Array.isArray(firstSched?.[0]) ? firstSched[0] : [];
+  const times = timesRaw
+    .filter((t) => Array.isArray(t))
+    .map((t) => `${String(t[0] ?? 0).padStart(2, "0")}:${String(t[1] ?? 0).padStart(2, "0")}`);
+  const daysOfWeek = Array.isArray(firstSched?.[1])
+    ? firstSched[1].filter((d) => typeof d === "number")
+    : [];
+  const daysOfMonth = Array.isArray(firstSched?.[2])
+    ? firstSched[2].filter((d) => typeof d === "number")
+    : [];
+  const repeatCount =
+    typeof firstSched?.[3] === "number" && firstSched[3] > 0 ? firstSched[3] : undefined;
+  const repeatEvery = typeof firstSched?.[4]?.[0] === "number" ? firstSched[4][0] : undefined;
+  const repeatUnitNum = typeof firstSched?.[4]?.[1] === "number" ? firstSched[4][1] : undefined;
+  const repeatUnitMap = { 1: "minute", 2: "hour", 3: "day", 4: "day", 5: "week", 6: "month", 7: "year" };
+  const repeatUnit = repeatUnitNum !== undefined ? (repeatUnitMap[repeatUnitNum] || String(repeatUnitNum)) : undefined;
+  const startDate = parseProtoDateIso(firstSched?.[5]);
+  const endDate = parseProtoDateIso(firstSched?.[6]);
+  const timeZone = typeof firstSched?.[7]?.[0] === "string" ? firstSched[7][0] : undefined;
+  const convObj = Array.isArray(spec?.[3]) ? spec[3] : null;
+  const conversationId =
+    typeof convObj?.[0] === "string" && convObj[0].trim()
+      ? normalizeConversationId(convObj[0]) || convObj[0].trim()
+      : undefined;
+  const modelId = typeof convObj?.[8] === "string" && convObj[8].trim() ? convObj[8].trim() : undefined;
+  const stateObj = Array.isArray(raw[2]) ? raw[2] : null;
+  let status = "unknown";
+  if (stateObj) {
+    if (typeof stateObj[0] === "number") {
+      // Legacy / compact numeric representation used in unit fixtures
+      const stateMap = { 0: "unspecified", 1: "active", 2: "paused", 3: "completed", 4: "pending_confirmation" };
+      status = stateMap[stateObj[0]] || `state_${stateObj[0]}`;
+    } else if (stateObj[0] != null) {
+      status = "pending_confirmation";
+    } else if (stateObj[1] != null) {
+      status = "active";
+    } else if (stateObj[4] != null) {
+      status = "paused";
+    } else if (stateObj[2] != null) {
+      status = "completed";
+    } else if (stateObj[3] != null) {
+      status = "cancelled";
+    } else if (stateObj[10] != null) {
+      status = "error";
+    }
+  }
+  const nextRunAt = parseProtoTimestampIso(stateObj?.[5]);
+  const createdAt = parseProtoTimestampIso(stateObj?.[6]);
+  if (!id && !prompt) return null;
+  return {
+    id,
+    title,
+    prompt,
+    status,
+    ...(conversationId ? { conversationId } : {}),
+    ...(modelId ? { modelId } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    ...(nextRunAt ? { nextRunAt } : {}),
+    schedule: {
+      ...(times.length > 0 ? { times } : {}),
+      ...(daysOfWeek.length > 0 ? { daysOfWeek } : {}),
+      ...(daysOfMonth.length > 0 ? { daysOfMonth } : {}),
+      ...(repeatCount !== undefined ? { repeatCount } : {}),
+      ...(repeatEvery !== undefined ? { every: repeatEvery } : {}),
+      ...(repeatUnit ? { unit: repeatUnit } : {}),
+      ...(startDate ? { startDate } : {}),
+      ...(endDate ? { endDate } : {}),
+      ...(timeZone ? { timeZone } : {}),
+    },
+  };
+}
+
+function buildScheduledTaskSpec(params, base = null) {
+  const prompt =
+    typeof params.prompt === "string" && params.prompt.trim()
+      ? params.prompt.trim()
+      : (base?.prompt || "");
+  const title =
+    typeof params.title === "string" && params.title.trim()
+      ? params.title.trim()
+      : (base?.title || prompt.slice(0, 60));
+
+  const baseTime = base?.schedule?.times?.[0];
+  const baseHour = baseTime ? Number.parseInt(baseTime.split(":")[0], 10) : 9;
+  const baseMinute = baseTime ? Number.parseInt(baseTime.split(":")[1], 10) : 0;
+  const hour = Math.min(
+    23,
+    Math.max(0, Number.isFinite(Number(params.hour)) ? Math.floor(Number(params.hour)) : (Number.isFinite(baseHour) ? baseHour : 9)),
+  );
+  const minute = Math.min(
+    59,
+    Math.max(0, Number.isFinite(Number(params.minute)) ? Math.floor(Number(params.minute)) : (Number.isFinite(baseMinute) ? baseMinute : 0)),
+  );
+  const every = Math.max(
+    1,
+    Number.isFinite(Number(params.every))
+      ? Math.floor(Number(params.every))
+      : (base?.schedule?.every || 1),
+  );
+  const unitStr = String(params.unit || base?.schedule?.unit || "day").trim().toLowerCase();
+  const unitCodeMap = { day: 4, daily: 4, week: 5, weekly: 5, month: 6, monthly: 6, year: 7, yearly: 7 };
+  const unitCode = unitCodeMap[unitStr] ?? 4;
+  let daysOfWeek = Array.isArray(params.daysOfWeek)
+    ? params.daysOfWeek.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 1 && d <= 7)
+    : (Array.isArray(base?.schedule?.daysOfWeek) ? base.schedule.daysOfWeek : []);
+  if (unitCode === 5 && daysOfWeek.length === 0) {
+    daysOfWeek = [getLocalIsoWeekday()];
+  }
+  const repeatCount =
+    Number.isFinite(Number(params.repeatCount)) && Math.floor(Number(params.repeatCount)) > 0
+      ? Math.floor(Number(params.repeatCount))
+      : base?.schedule?.repeatCount;
+  const timeZone =
+    (typeof params.timeZone === "string" && params.timeZone.trim()) ||
+    base?.schedule?.timeZone ||
+    (typeof Intl !== "undefined" ? Intl.DateTimeFormat().resolvedOptions().timeZone : "") ||
+    "UTC";
+
+  // _.BBb:
+  //   [0] _.iQd: [query, null, title, origin=1]
+  //   [2] [ _.aQd ]: [ [[[hour, minute, 0]], daysOfWeek||null, null, repeatCount||null, [every, unitCode], null, null, [timeZone]] ]
+  //   [3] _.bQd: [conversationId || null, languageCode || "en", ... , modelId (index 8)]
+  const iQd = [prompt, null, title, base ? null : 1];
+  const aQd = [
+    [[hour, minute, 0]],
+    daysOfWeek.length > 0 ? daysOfWeek : null,
+    null,
+    repeatCount ?? null,
+    [every, unitCode],
+    null,
+    null,
+    [timeZone],
+  ];
+  const languageCode =
+    typeof params.languageCode === "string" && params.languageCode.trim()
+      ? params.languageCode.trim()
+      : "en";
+  const modelId = resolveTaskModelId(params.model) || base?.modelId;
+  const bQd = [
+    params.conversationId
+      ? toWireConversationId(params.conversationId)
+      : (base?.conversationId ? toWireConversationId(base.conversationId) : null),
+    languageCode,
+  ];
+  if (modelId) {
+    while (bQd.length < 8) bQd.push(null);
+    bQd[8] = modelId;
+  }
+  return [iQd, null, [aQd], bQd];
+}
+
+async function fastListTasks(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const parts = await batchExecute(authSlot, [{ rpcid: "XPSWpd", payload: "[]", identifier: "generic" }]);
+  const errPart = parts.find((p) => p.rpcid === "XPSWpd" && p.error) || parts.find((p) => p.error);
+  const okPart = parts.find((p) => p.rpcid === "XPSWpd" && !p.error);
+  if (!okPart && errPart) {
+    throw new Error(`FAST_TASKS_FAILED: ${errPart.error}`);
+  }
+  const rawTasks = Array.isArray(okPart?.body?.[0]) ? okPart.body[0] : [];
+  const tasks = rawTasks.map(parseScheduledTaskRecord).filter(Boolean);
+  const maxRunningTasks =
+    Array.isArray(okPart?.body?.[1]) && typeof okPart.body[1][0] === "number"
+      ? okPart.body[1][0]
+      : undefined;
+  return { tasks, ...(maxRunningTasks !== undefined ? { maxRunningTasks } : {}) };
+}
+
+async function fastManageTask(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const action = String(params.action || "list").trim().toLowerCase();
+  if (action === "list") return fastListTasks(params);
+
+  const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
+  if (action === "get") {
+    if (!taskId) throw new Error("taskId is required for action='get'.");
+    const parts = await batchExecute(authSlot, [{ rpcid: "kwDCne", payload: JSON.stringify([taskId]), identifier: "generic" }]);
+    const errPart = parts.find((p) => p.error);
+    if (errPart) throw new Error(`FAST_TASK_GET_FAILED: ${errPart.error}`);
+    const okPart = parts.find((p) => p.rpcid === "kwDCne" && !p.error);
+    return { task: parseScheduledTaskRecord(okPart?.body?.[0]) };
+  }
+  if (action === "pause" || action === "resume" || action === "confirm" || action === "delete") {
+    if (!taskId) throw new Error(`taskId is required for action='${action}'.`);
+    const rpcMap = { pause: "DH63Df", resume: "uFEB7", confirm: "ttdQDb", delete: "Q4Gw3c" };
+    const rpcid = rpcMap[action];
+    // DeleteTask (Q4Gw3c / _.UBb) uses field 2 repeated task_ids: [null, [taskId]] (Lji: _.Og(a, 2, b))
+    const payload = action === "delete" ? JSON.stringify([null, [taskId]]) : JSON.stringify([taskId]);
+    const parts = await batchExecute(authSlot, [{ rpcid, payload, identifier: "generic" }]);
+    const errPart = parts.find((p) => p.error);
+    if (errPart) throw new Error(`FAST_TASK_${action.toUpperCase()}_FAILED: ${errPart.error}`);
+    const okPart = parts.find((p) => p.rpcid === rpcid && !p.error);
+    let task = parseScheduledTaskRecord(okPart?.body?.[0]);
+    if (!task && action === "pause") {
+      // Google's PauseTask (DH63Df) returns empty body; mirror Web UI by fetching fresh state
+      const fresh = await batchExecute(authSlot, [{ rpcid: "kwDCne", payload: JSON.stringify([taskId]), identifier: "generic" }]).catch(() => []);
+      const freshOk = fresh.find((p) => p.rpcid === "kwDCne" && !p.error);
+      task = parseScheduledTaskRecord(freshOk?.body?.[0]);
+    }
+    if (!task && action === "resume") {
+      const rejection = parseScheduledTaskRejection(okPart?.body?.[1]);
+      if (rejection) throw new Error(`FAST_TASK_RESUME_REJECTED: ${rejection}`);
+    }
+    return { ok: true, action, taskId, ...(task ? { task } : {}) };
+  }
+  if (action === "create") {
+    const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
+    if (!prompt) throw new Error("prompt is required for action='create'.");
+    const spec = buildScheduledTaskSpec(params, null);
+    const payload = JSON.stringify([spec]);
+    const parts = await batchExecute(authSlot, [{ rpcid: "Jba3ib", payload, identifier: "generic" }]);
+    const errPart = parts.find((p) => p.error);
+    if (errPart) throw new Error(`FAST_TASK_CREATE_FAILED: ${errPart.error}`);
+    const okPart = parts.find((p) => p.rpcid === "Jba3ib" && !p.error);
+    let created = parseScheduledTaskRecord(okPart?.body?.[1] || okPart?.body?.[0]);
+    if (!created) {
+      const rejection = parseScheduledTaskRejection(okPart?.body?.[2]);
+      if (rejection) throw new Error(`FAST_TASK_CREATE_REJECTED: ${rejection}`);
+    }
+    const autoConfirm = params.autoConfirm !== false;
+    if (created?.id && autoConfirm && created.status === "pending_confirmation") {
+      // Google's CreateTask (Jba3ib) creates tasks in pending_confirmation; confirm via ttdQDb so the task becomes active immediately
+      const confirmParts = await batchExecute(authSlot, [
+        { rpcid: "ttdQDb", payload: JSON.stringify([created.id]), identifier: "generic" },
+      ]);
+      const confirmErr = confirmParts.find((p) => p.error);
+      if (confirmErr) throw new Error(`FAST_TASK_CONFIRM_FAILED: ${confirmErr.error}`);
+      const confirmOk = confirmParts.find((p) => p.rpcid === "ttdQDb" && !p.error);
+      const confirmed = parseScheduledTaskRecord(confirmOk?.body?.[0]);
+      if (confirmed) {
+        created = confirmed;
+      } else {
+        const confirmRejection = parseScheduledTaskRejection(confirmOk?.body?.[1]);
+        if (confirmRejection) throw new Error(`FAST_TASK_CONFIRM_REJECTED: ${confirmRejection}`);
+      }
+    }
+    return { ok: true, action: "create", ...(created ? { task: created } : { raw: okPart?.body ?? null }) };
+  }
+  if (action === "update") {
+    if (!taskId) throw new Error("taskId is required for action='update'.");
+    // Read existing task so partial updates preserve unchanged prompt/schedule fields cleanly
+    const existingRes = await batchExecute(authSlot, [{ rpcid: "kwDCne", payload: JSON.stringify([taskId]), identifier: "generic" }]);
+    const existingErr = existingRes.find((p) => p.error);
+    if (existingErr) throw new Error(`FAST_TASK_UPDATE_GET_FAILED: ${existingErr.error}`);
+    const existingOk = existingRes.find((p) => p.rpcid === "kwDCne" && !p.error);
+    const existing = parseScheduledTaskRecord(existingOk?.body?.[0]);
+    if (!existing) throw new Error(`FAST_TASK_UPDATE_NOT_FOUND: Task "${taskId}" not found.`);
+
+    // UpdateTask (HRoTod / Zii) passes [iQd, null, [aQd]] without bQd
+    const fullSpec = buildScheduledTaskSpec(params, existing);
+    const spec = [fullSpec[0], null, fullSpec[2]];
+    const maskPaths = [];
+    if (params.title !== undefined) {
+      maskPaths.push("scheduled_task.title");
+    }
+    if (params.prompt !== undefined) {
+      maskPaths.push("scheduled_task.query");
+    }
+    if (
+      params.hour !== undefined ||
+      params.minute !== undefined ||
+      params.every !== undefined ||
+      params.unit !== undefined ||
+      params.daysOfWeek !== undefined ||
+      params.repeatCount !== undefined ||
+      params.timeZone !== undefined
+    ) {
+      maskPaths.push("schedules");
+    }
+    if (maskPaths.length === 0) {
+      throw new Error("action='update' requires at least one field to change (prompt, title, hour, minute, every, unit, daysOfWeek, repeatCount, or timeZone).");
+    }
+    // _.DCb = [taskId, _.BBb spec, _.Ku([paths])]
+    const payload = JSON.stringify([taskId, spec, [maskPaths]]);
+    const parts = await batchExecute(authSlot, [{ rpcid: "HRoTod", payload, identifier: "generic" }]);
+    const errPart = parts.find((p) => p.error);
+    if (errPart) throw new Error(`FAST_TASK_UPDATE_FAILED: ${errPart.error}`);
+    const okPart = parts.find((p) => p.rpcid === "HRoTod" && !p.error);
+    const updated = parseScheduledTaskRecord(okPart?.body?.[1] || okPart?.body?.[0]);
+    if (!updated) {
+      const rejection = parseScheduledTaskRejection(okPart?.body?.[2]);
+      if (rejection) throw new Error(`FAST_TASK_UPDATE_REJECTED: ${rejection}`);
+    }
+    return { ok: true, action: "update", taskId, ...(updated ? { task: updated } : { raw: okPart?.body ?? null }) };
+  }
+  throw new Error(`Unsupported task action "${action}".`);
+}
+
+async function fastListConversations(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const limit = Math.min(200, Math.max(1, Number(params.limit) || 20));
+  const query = typeof params.query === "string" ? params.query.trim().toLowerCase() : "";
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+  const pageSize = Math.min(50, query ? Math.max(limit, 30) : limit);
+  const out = [];
+  const seen = new Set();
+
+  const appendItems = (list, pinned) => {
+    for (const item of list) {
+      if (!Array.isArray(item) || typeof item[0] !== "string") continue;
+      const cleanId = item[0].replace(/^c_/, "").trim();
+      if (!cleanId || seen.has(cleanId)) continue;
+      seen.add(cleanId);
+      const title = typeof item[1] === "string" && item[1].trim() ? item[1].trim() : cleanId;
+      if (query && !title.toLowerCase().includes(query) && !cleanId.toLowerCase().includes(query)) {
+        continue;
+      }
+      out.push({
+        id: cleanId,
+        title,
+        url: `${base}/app/${cleanId}`,
+        pinned,
+        active: false,
+      });
+      if (out.length >= limit) break;
+    }
+  };
+
+  // Pinned uses standard filter [1, null, 1]; recent uses unpartitioned filter (field 10 = 1)
+  // matching Gemini Web's loadInitialConversationsHistoryUnpartitionedEffectObs so all
+  // model/agent/research conversations shown in the sidebar are returned.
+  const buildListFilter = (pinnedFlag) =>
+    pinnedFlag === 1
+      ? [1, null, 1]
+      : [0, null, 1, null, null, null, null, null, null, 1];
+
+  // Page 1: fetch pinned + first page of recent together
+  const firstParts = await batchExecute(authSlot, [
+    { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(1)]), identifier: "pinned" },
+    { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, null, buildListFilter(0)]), identifier: "recent" },
+  ]);
+
+  let pinnedCursor = null;
+  let recentCursor = null;
+  for (const part of firstParts) {
+    if (part.rpcid !== "MaZiqc") continue;
+    const pinned = part.identifier === "pinned";
+    const list = Array.isArray(part.body?.[2]) ? part.body[2] : [];
+    appendItems(list, pinned);
+    const nextCursor = typeof part.body?.[1] === "string" && part.body[1].trim() ? part.body[1].trim() : null;
+    if (pinned) pinnedCursor = nextCursor;
+    else recentCursor = nextCursor;
+    if (out.length >= limit) break;
+  }
+
+  // Follow pagination cursors (body[1]) when Google returns a partial page or when limit/query needs more pages
+  const drainCursor = async (initialCursor, filterType, identifier, pinned) => {
+    let cursor = initialCursor;
+    const seenCursors = new Set();
+    let pages = 0;
+    const MAX_EXTRA_PAGES = 15;
+    while (cursor && out.length < limit && pages < MAX_EXTRA_PAGES) {
+      if (seenCursors.has(cursor)) break;
+      seenCursors.add(cursor);
+      pages += 1;
+      const parts = await batchExecute(authSlot, [
+        { rpcid: "MaZiqc", payload: JSON.stringify([pageSize, cursor, buildListFilter(filterType)]), identifier },
+      ]);
+      const part = parts.find((p) => p.rpcid === "MaZiqc" && !p.error);
+      if (!part) break;
+      const list = Array.isArray(part.body?.[2]) ? part.body[2] : [];
+      appendItems(list, pinned);
+      cursor = typeof part.body?.[1] === "string" && part.body[1].trim() ? part.body[1].trim() : null;
+    }
+  };
+
+  if (out.length < limit && pinnedCursor) {
+    await drainCursor(pinnedCursor, 1, "pinned", true);
+  }
+  if (out.length < limit && recentCursor) {
+    await drainCursor(recentCursor, 0, "recent", false);
+  }
+
+  return out;
+}
+
+function normalizeConversationId(raw) {
+  if (typeof raw !== "string") return null;
+  const id = raw.trim().replace(/^c_/, "");
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(id) ? id : null;
+}
+
+function toWireConversationId(raw) {
+  const id = normalizeConversationId(raw);
+  return id ? `c_${id}` : null;
+}
+
+async function fastDeleteConversations({ conversationIds, authUser } = {}) {
+  const ids = [...new Set((Array.isArray(conversationIds) ? conversationIds : [])
+    .map(normalizeConversationId).filter(Boolean))];
+  const deleted = [];
+  const failed = [];
+  if (ids.length === 0) return { deleted, failed };
+
+  const authSlot = await resolveEffectiveAuthSlot({ authUser });
+  const deleteOne = async (id) => {
+    const rpc = {
+      rpcid: "GzXR5e",
+      payload: JSON.stringify([toWireConversationId(id)]),
+      identifier: "generic",
+    };
+    let parts;
+    try {
+      parts = await batchExecute(authSlot, [rpc]);
+    } catch (err) {
+      failed.push({ id, error: String(err.message ?? err) });
+      return;
+    }
+    const matches = parts.filter((part) => part.rpcid === "GzXR5e" || part.identifier === "generic");
+    const errPart = matches.find((part) => part.error) ?? parts.find((part) => part.error);
+    const error = errPart?.error;
+    const errorCode = errPart?.errorCode;
+    const success = matches.some((part) => part.rpcid === "GzXR5e" && !part.error);
+    const isNotFound =
+      errorCode === 5 ||
+      Boolean(error && /already[ _-]deleted|not[ _-]found/i.test(error));
+    if ((success && !error) || isNotFound) {
+      deleted.push(id);
+    } else {
+      failed.push({ id, error: error || "No matching GzXR5e response." });
+    }
+  };
+
+  // Run single-RPC GzXR5e calls (matching Gemini Web UI wire format) with bounded concurrency
+  // so one bad ID or Boq batch limit can never HTTP-400 the entire delete batch.
+  const CONCURRENCY = 4;
+  for (let i = 0; i < ids.length; i += CONCURRENCY) {
+    await Promise.all(ids.slice(i, i + CONCURRENCY).map(deleteOne));
+  }
+  return { deleted, failed };
+}
+
+async function fastGetArtifact(params = {}) {
+  const artifactId = typeof params.artifactId === "string" ? params.artifactId.trim() : "";
+  if (!artifactId) throw new Error("artifactId must be non-empty.");
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const parts = await batchExecute(authSlot, [
+    { rpcid: "vCj0tc", payload: JSON.stringify([artifactId]), identifier: "generic" },
+  ]);
+  const part = parts.find((p) => p.rpcid === "vCj0tc" && !p.error);
+  if (!part?.body) {
+    const errPart = parts.find((p) => p.error);
+    throw new Error(errPart?.error || `vCj0tc returned no artifact for "${artifactId}".`);
+  }
+  const parsed = extractArtifactFromUu(part.body);
+  return parsed || { artifactId, kind: "unknown", title: "", text: "" };
+}
+
+function parseConversationTurnFromHnvqhb(rawTurn, includeThoughts = false) {
+  if (!Array.isArray(rawTurn)) return null;
+  // _.qJ: [0]=convIdWrap, [1]=parentIds, [2]=_.D6d request, [3]=_.L3d response
+  const reqObj = Array.isArray(rawTurn[2]) ? rawTurn[2] : null;
+  const userText =
+    (typeof reqObj?.[0]?.[0] === "string" ? reqObj[0][0] : "") ||
+    (Array.isArray(reqObj?.[0]?.[0]) && typeof reqObj[0][0][0] === "string" ? reqObj[0][0][0] : "") ||
+    "";
+  const resObj = Array.isArray(rawTurn[3]) ? rawTurn[3] : null;
+  const rid =
+    (typeof rawTurn[0]?.[1] === "string" && rawTurn[0][1]) ||
+    (typeof resObj?.[0]?.[0] === "string" && resObj[0][0]) ||
+    null;
+
+  // Candidates live in resObj[0] (array of candidate arrays, matching StreamGenerate inner[4])
+  const candidates = Array.isArray(resObj?.[0])
+    ? resObj[0]
+    : Array.isArray(resObj) && Array.isArray(resObj[0])
+      ? resObj[0]
+      : [];
+
+  let rcid = null;
+  let bestText = "";
+  let bestThoughts = "";
+  let sources = [];
+  let images = [];
+  let researchPlan = null;
+  let artifacts = [];
+
+  for (const cand of candidates) {
+    if (!Array.isArray(cand)) continue;
+    if (typeof cand[0] === "string" && cand[0].startsWith("rc_")) rcid = cand[0];
+    if (Array.isArray(cand[1])) {
+      for (const t of cand[1]) {
+        if (typeof t === "string" && t.trim().length > bestText.length) bestText = t;
+      }
+    }
+    const thoughtNode = cand[37]?.[0]?.[0];
+    if (typeof thoughtNode === "string" && thoughtNode.length > bestThoughts.length) {
+      bestThoughts = thoughtNode;
+    }
+    const candSources = extractRichSourcesFromCandidate(cand);
+    if (candSources.length > sources.length) sources = candSources;
+    const candImages = extractRichGeneratedImagesFromCandidate(cand);
+    if (candImages.length > images.length) images = candImages;
+    const candPlan = extractDeepResearchPlanFromCandidate(cand);
+    if (candPlan) researchPlan = candPlan;
+    const candArtifacts = extractArtifactsFromCandidate(cand);
+    if (candArtifacts.length > 0) artifacts = artifacts.concat(candArtifacts);
+  }
+
+  const cleanText = bestText.replace(FAST_ARTIFACTS_URL_RE, "").trim();
+  const drArtifact = artifacts.find((a) => a.kind === "deep_research" && a.text?.trim());
+  const canvasArtifact = artifacts.find((a) => (a.kind === "doc" || a.kind === "code") && a.text?.trim());
+  const primaryText = drArtifact?.text?.trim() || canvasArtifact?.text?.trim() || cleanText;
+  const artifactSources = artifacts.flatMap((a) => a.sources || []);
+  const mergedSources = extractMarkdownLinksAsSources(
+    primaryText,
+    mergeUniqueSources(sources, artifactSources),
+  );
+
+  return {
+    userText: String(userText || "").trim(),
+    assistantMarkdown: primaryText,
+    assistantPlainText: primaryText,
+    rawReplyText: cleanText,
+    ...(includeThoughts && bestThoughts.trim() ? { thoughts: bestThoughts.trim() } : {}),
+    sources: mergedSources,
+    images,
+    artifacts,
+    ...(canvasArtifact
+      ? {
+          canvas: {
+            title: canvasArtifact.title,
+            content: canvasArtifact.text,
+            ...(canvasArtifact.language ? { language: canvasArtifact.language } : {}),
+          },
+        }
+      : {}),
+    ...(researchPlan ? { researchPlan } : {}),
+    rid,
+    rcid,
+  };
+}
+
+async function hydrateArtifactsIfNeeded(authSlot, artifacts) {
+  if (!Array.isArray(artifacts) || artifacts.length === 0) return artifacts || [];
+  const hydrated = [];
+  for (const art of artifacts) {
+    if (art && art.artifactId && (!art.text || art.text.trim().length === 0)) {
+      try {
+        const fetched = await fastGetArtifact({ artifactId: art.artifactId, authUser: String(authSlot) });
+        if (fetched && fetched.text && fetched.text.trim().length > 0) {
+          hydrated.push({
+            ...art,
+            ...fetched,
+            kind: fetched.kind !== "unknown" ? fetched.kind : art.kind,
+            title: fetched.title || art.title,
+            sources: mergeUniqueSources(art.sources, fetched.sources),
+          });
+          continue;
+        }
+      } catch {
+        // Keep unhydrated artifact metadata
+      }
+    }
+    hydrated.push(art);
+  }
+  return hydrated;
+}
+
+async function fastGetConversation(params = {}) {
+  const cleanCid = normalizeConversationId(params.conversationId);
+  if (!cleanCid) throw new Error("conversationId must be a valid conversation ID.");
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const lastNTurns = Math.min(100, Math.max(1, Number(params.lastNTurns) || 10));
+  const includeThoughts = Boolean(params.includeThoughts);
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+
+  // _.sUb: [wireCid, pageSize, pageToken, requestSource=1, theme=[0], clientCapabilities=[4]]
+  const payload = JSON.stringify([toWireConversationId(cleanCid), lastNTurns, null, 1, [0], [4]]);
+  const parts = await batchExecute(authSlot, [{ rpcid: "hNvQHb", payload, identifier: "generic" }]);
+  const errPart = parts.find((p) => p.rpcid === "hNvQHb" && p.error) || parts.find((p) => p.error);
+  const okPart = parts.find((p) => p.rpcid === "hNvQHb" && !p.error);
+  if (!okPart?.body) {
+    const errMsg = errPart?.error || "hNvQHb returned no conversation payload.";
+    if (errPart?.errorCode === 5 || /not[ _-]found/i.test(errMsg)) {
+      throw new Error(`CONVERSATION_NOT_FOUND: Conversation "${cleanCid}" does not exist or was deleted on Gemini Web.`);
+    }
+    throw new Error(`FAST_GET_CONVERSATION_FAILED: ${errMsg}`);
+  }
+
+  const body = okPart.body;
+  const rawTurns = Array.isArray(body?.[0]) ? body[0] : [];
+  const convStatusState = typeof body?.[4]?.[0] === "number" ? body[4][0] : 0;
+  const inProgress = convStatusState === 2;
+  const rawMetaTitle = typeof body?.[3]?.[0] === "string" ? body[3][0].trim() : null;
+
+  // hNvQHb returns turns newest-first in Gemini Web; normalize to chronological (oldest -> newest)
+  const orderedRaw = [...rawTurns].reverse();
+  const parsedTurns = [];
+  for (let i = 0; i < orderedRaw.length; i++) {
+    const parsed = parseConversationTurnFromHnvqhb(orderedRaw[i], includeThoughts);
+    if (!parsed) continue;
+    // Hydrate latest turn artifacts if text was deferred behind artifactId
+    if (i === orderedRaw.length - 1 && parsed.artifacts.length > 0) {
+      parsed.artifacts = await hydrateArtifactsIfNeeded(authSlot, parsed.artifacts);
+      const drArt = parsed.artifacts.find((a) => a.kind === "deep_research" && a.text?.trim());
+      const canvasArt = parsed.artifacts.find((a) => (a.kind === "doc" || a.kind === "code") && a.text?.trim());
+      if (drArt?.text?.trim()) {
+        parsed.assistantMarkdown = drArt.text.trim();
+        parsed.assistantPlainText = drArt.text.trim();
+        parsed.sources = extractMarkdownLinksAsSources(
+          parsed.assistantMarkdown,
+          mergeUniqueSources(parsed.sources, drArt.sources),
+        );
+      }
+      if (canvasArt?.text?.trim()) {
+        parsed.canvas = {
+          title: canvasArt.title,
+          content: canvasArt.text,
+          ...(canvasArt.language ? { language: canvasArt.language } : {}),
+        };
+      }
+    }
+    parsedTurns.push({ index: parsedTurns.length, ...parsed });
+  }
+
+  const sliced = parsedTurns.slice(-lastNTurns).map((t, idx) => ({ ...t, index: idx }));
+  return {
+    conversationId: cleanCid,
+    url: `${base}/app/${cleanCid}`,
+    title: rawMetaTitle || null,
+    inProgress,
+    convStatusState,
+    turns: sliced,
+    ...(params.includeRawSample ? { rawTurnCount: rawTurns.length, rawSample: rawTurns[0] ?? null } : {}),
+  };
+}
+
+async function fastGenerate(params = {}, emitProgress = null) {
+  const prompt = typeof params.prompt === "string" ? params.prompt : "";
+  if (!prompt.trim()) throw new Error("Prompt must be non-empty.");
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const feature =
+    params.feature === "deep_research" ||
+    params.feature === "canvas" ||
+    params.feature === "create_image"
+      ? params.feature
+      : "default";
+  const featureModeNum = FAST_FEATURE_MODE[feature] || 0;
+  const requiresSessionFeature = feature === "deep_research" || feature === "canvas";
+  const temporary = requiresSessionFeature ? false : params.temporary !== false;
+  const deferTemporaryDelete = Boolean(params.deferTemporaryDelete);
+  const researchPlanAction = params.researchPlanAction === "pause" ? "pause" : "auto_confirm";
+  const isConfirmingPlan = Boolean(params.confirmResearchPlan);
+  const effectiveModel =
+    (feature === "deep_research" || feature === "canvas") &&
+    (!params.model || /^(?:auto|gemini-auto)$/i.test(String(params.model).trim()))
+      ? "Carbon"
+      : feature === "default" && !params.model
+        ? "Neon"
+        : params.model;
+  const mc = resolveFastModelConfig(effectiveModel);
+  const defaultTimeoutMs =
+    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 300_000 : 180_000;
+  const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
+  // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
+  const hardTimeoutMs = timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + hardTimeoutMs;
+  const gemId = typeof params.gemId === "string" && params.gemId.trim() ? params.gemId.trim() : null;
+  const notebookAttachments = Array.isArray(params.notebookIds)
+    ? params.notebookIds
+        .map((n) => (typeof n === "string" ? n.trim() : String(n?.id || "").trim()))
+        .filter(Boolean)
+    : [];
+  const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
+  const jobKey = typeof params.jobId === "string" && params.jobId.trim() ? params.jobId.trim() : null;
+  const jobController = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const jobEntry = jobKey && jobController ? { controller: jobController, cancelled: false } : null;
+  if (jobKey && jobEntry) activeFastControllers.set(jobKey, jobEntry);
+
+  const isFollowUp = Boolean(!temporary && params.conversationId && params.responseId && params.choiceId);
+  const normFollowUpCid = isFollowUp ? toWireConversationId(params.conversationId) : "";
+  const orphanIds = new Set();
+  const deleteOne = async (id) => {
+    try {
+      const result = await fastDeleteConversations({ conversationIds: [id], authUser: String(authSlot) });
+      return result.deleted.includes(id) ? null : result.failed[0]?.error || "Delete was not confirmed.";
+    } catch (err) {
+      return String(err.message ?? err);
+    }
+  };
+  let streamState;
+  let activeCid = normalizeConversationId(params.conversationId) || null;
+  const abortableSleep = (ms) =>
+    new Promise((resolve) => {
+      if (jobEntry?.cancelled || jobController?.signal?.aborted) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        jobController?.signal?.removeEventListener?.("abort", onAbort);
+        resolve();
+      }, ms);
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      jobController?.signal?.addEventListener?.("abort", onAbort, { once: true });
+    });
+
+  try {
+    if (isFollowUp && !normFollowUpCid) throw new Error("CURSOR_STALE: Invalid conversation ID.");
+
+    const rawFiles = Array.isArray(params.files) ? params.files : [];
+    let uploadedAttachments = [];
+    if (rawFiles.length > 0) {
+      emitProgress?.({ stage: "uploading", elapsedMs: 0 });
+      const uploadController = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const onJobAbort = () => uploadController?.abort();
+      if (jobController?.signal) {
+        if (jobController.signal.aborted) uploadController?.abort();
+        else if (typeof jobController.signal.addEventListener === "function") {
+          jobController.signal.addEventListener("abort", onJobAbort, { once: true });
+        }
+      }
+      try {
+        uploadedAttachments = await Promise.all(
+          rawFiles.map((f) =>
+            uploadFastAttachment(
+              authSlot,
+              f,
+              Math.min(60_000, Math.max(5_000, deadline - Date.now())),
+              uploadController?.signal ?? null,
+            ).catch((err) => {
+              uploadController?.abort(err instanceof Error ? err : new Error(String(err)));
+              throw err;
+            }),
+          ),
+        );
+      } catch (err) {
+        if (jobEntry?.cancelled) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled during attachment upload.");
+        }
+        throw err;
+      } finally {
+        if (jobController?.signal && typeof jobController.signal.removeEventListener === "function") {
+          jobController.signal.removeEventListener("abort", onJobAbort);
+        }
+      }
+    }
+
+    // Check cached/persisted tier (and warm once on cold start for Auto/Hydrogen) so paid/Ultra
+    // accounts ALWAYS get inner[49]=40 no-hang slot even right after Chrome restart or extension reload.
+    let tier = usageCache.get(String(authSlot))?.snapshot?.subscriptionTier;
+    if (!tier && mc.mode !== 8 && mc.mode !== 3) {
+      for (const area of [chrome.storage?.session, chrome.storage?.local]) {
+        if (tier || !area?.get) continue;
+        const storedTier = await area.get(["subscriptionTierBySlot"]).catch(() => ({}));
+        tier = storedTier?.subscriptionTierBySlot?.[String(authSlot)];
+      }
+      if (!tier && (mc.mode === 1 || mc.mode === 6) && mc.think === 1) {
+        const abortWarm = jobController?.signal
+          ? new Promise((r) => {
+              if (jobController.signal.aborted) r(null);
+              else jobController.signal.addEventListener?.("abort", () => r(null), { once: true });
+            })
+          : null;
+        const warmed = await Promise.race([
+          fetchGeminiUsage({ authUser: String(authSlot) }).catch(() => null),
+          new Promise((r) => setTimeout(() => r(null), 2_500)),
+          ...(abortWarm ? [abortWarm] : []),
+        ]);
+        if (jobEntry?.cancelled) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+        }
+        tier = warmed?.subscriptionTier ?? usageCache.get(String(authSlot))?.snapshot?.subscriptionTier;
+      }
+    }
+    const isPaid = Boolean(
+      mc.mode === 8 ||
+        mc.mode === 3 ||
+        (tier && !/FREE|TIER1|UNSPECIFIED/i.test(String(tier))),
+    );
+
+    const runStreamTurn = async ({
+      turnPrompt,
+      turnFollowUp,
+      turnFiles,
+      turnFeatureMode,
+      allowEmptyWithPlanOrArtifact = false,
+      turnIdleTimeoutCapMs = 120_000,
+    }) => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (jobEntry?.cancelled) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+        }
+        const remainingHardMs = Math.max(5_000, deadline - Date.now());
+        const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+        const reqUUID = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+        const hdrUUID = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}-h`;
+        const inner = new Array(FAST_INNER_SLOTS).fill(null);
+        const uploadedEntries = turnFiles.map((u) => [[u.uploadPath, 1], u.name]);
+        // NotebookLM attachment wire shape per _.XAe: _.av field 2 (idx 1)=name, field 12 (idx 11)=[[notebookId]]
+        const notebookEntries =
+          !turnFollowUp && notebookAttachments.length > 0
+            ? notebookAttachments.map((nbId) => [
+                null,
+                nbId,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                [[nbId]],
+              ])
+            : [];
+        const combinedAttachments = [...uploadedEntries, ...notebookEntries];
+        const fileSlot = combinedAttachments.length > 0 ? combinedAttachments : null;
+        inner[0] = [turnPrompt, 0, null, fileSlot, null, null, 0];
+        inner[1] = ["en"];
+        inner[2] = turnFollowUp
+          ? [turnFollowUp.wireCid, String(turnFollowUp.rid), String(turnFollowUp.rcid), null, null, null, null, null, null, ""]
+          : ["", "", "", null, null, null, null, null, null, ""];
+        inner[6] = [0];
+        inner[7] = 1;
+        inner[10] = 1;
+        inner[11] = 0;
+        inner[17] = [[0]];
+        inner[18] = 0;
+        if (gemId) inner[GEM_FLAG_INDEX] = gemId;
+        inner[27] = 1;
+        inner[30] = [4];
+        inner[41] = [1];
+        if (temporary && !turnFollowUp && (turnFiles.length === 0 || !deferTemporaryDelete)) {
+          inner[45] = 1;
+        }
+        inner[53] = 0;
+        inner[59] = reqUUID;
+        inner[61] = [];
+        inner[68] = 1;
+        inner[79] = mc.mode;
+        inner[80] = mc.think;
+        inner[91] = 0;
+        inner[96] = mc.think !== 1 ? 1 : 0;
+
+        if (turnFeatureMode === FAST_FEATURE_MODE.deep_research) {
+          // Exact wire fields captured from Gemini Web Deep Research:
+          // inner[30]=client capabilities, inner[54]=vBe Web Search source, inner[55]=CBe source selector
+          inner[6] = [1];
+          inner[30] = [4, 27, 28, 16, 19, 12];
+          inner[49] = FAST_FEATURE_MODE.deep_research;
+          inner[54] = [[[[[1]]]]];
+          inner[55] = [[1]];
+          inner[68] = 2;
+          inner[91] = 1;
+          inner[96] = 0;
+          inner[98] = 1;
+        } else if (turnFeatureMode) {
+          // Dedicated feature modes (Canvas=2, Create Image=14)
+          inner[6] = [1];
+          inner[30] = [4, 27, 28, 16, 19, 12];
+          inner[49] = turnFeatureMode;
+          inner[68] = 2;
+          inner[91] = 1;
+          inner[96] = 0;
+          inner[98] = 1;
+        } else if (mc.mode === 8) {
+          inner[6] = [1];
+          inner[30] = [];
+          inner[49] = FAST_FEATURE_MODE.remy;
+          inner[68] = 2;
+          inner[83] = 1;
+          inner[91] = 1;
+          inner[96] = 1;
+          inner[98] = 1;
+        } else if (mc.mode === 3 || (isPaid && (mc.mode === 1 || mc.mode === 6) && mc.think === 1)) {
+          inner[49] = FAST_FEATURE_MODE.remy;
+        }
+
+        const outerJson = JSON.stringify([null, JSON.stringify(inner)]);
+        const form = new URLSearchParams({ "f.req": outerJson, at: tokens.xsrf });
+        const reqId = nextFastReqId();
+        const endpoint = `${base}/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=${encodeURIComponent(tokens.bl)}&hl=en&_reqid=${reqId}&rt=c`;
+        // Field 8 (index 7) of x-goog-ext-525001261-jspb is _.wic(a, isTemporaryChat)
+        const headerTempFlag =
+          temporary && !turnFollowUp && !turnFeatureMode && turnFiles.length === 0 ? 1 : 0;
+        const modelHeader = turnFeatureMode
+          ? `[1,null,null,null,"${mc.hexId}",null,"en",0,[4,33,22,5,6,8,16,19,20,38],null,null,1,null,null,${mc.mode},${mc.think},"${hdrUUID}",${JSON.stringify([tokens.bl])}]`
+          : `[1,null,null,null,"${mc.hexId}",null,null,${headerTempFlag},[4,5,6,8],null,null,1,null,null,${mc.mode},${mc.think},"${hdrUUID}"]`;
+
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const onJobAbort = () =>
+          controller?.abort(new Error("FAST_CANCELLED: Fast generation cancelled by caller."));
+        if (jobController?.signal) {
+          if (jobController.signal.aborted) onJobAbort();
+          else if (typeof jobController.signal.addEventListener === "function") {
+            jobController.signal.addEventListener("abort", onJobAbort, { once: true });
+          }
+        }
+        const idleTimeoutMs = Math.min(turnIdleTimeoutCapMs, Math.max(90_000, timeoutMs), remainingHardMs);
+        const timer = controller
+          ? setTimeout(
+              () =>
+                controller.abort(
+                  new Error(`FAST_TIMEOUT: StreamGenerate exceeded timeoutMs (${timeoutMs}ms).`),
+                ),
+              remainingHardMs,
+            )
+          : null;
+        let firstByteTimer = controller
+          ? setTimeout(
+              () =>
+                controller.abort(
+                  new Error(
+                    `FAST_TIMEOUT: StreamGenerate received no response headers after ${idleTimeoutMs}ms.`,
+                  ),
+                ),
+              idleTimeoutMs,
+            )
+          : null;
+        let waitingHeartbeat =
+          emitProgress && typeof setInterval === "function"
+            ? setInterval(() => {
+                emitProgress({ stage: "requesting", elapsedMs: Date.now() - startedAt });
+              }, 20_000)
+            : null;
+        let res;
+        let parsed;
+        streamState = createStreamParseState();
+        try {
+          emitProgress?.({ stage: "requesting", elapsedMs: Date.now() - startedAt });
+          res = await fetch(endpoint, {
+            method: "POST",
+            credentials: "include",
+            redirect: "manual",
+            headers: {
+              Accept: "*/*",
+              "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+              "X-Same-Domain": "1",
+              "X-Goog-AuthUser": String(authSlot),
+              "x-goog-ext-73010989-jspb": "[0]",
+              "x-goog-ext-73010990-jspb": "[0,0,0]",
+              "x-goog-ext-525001261-jspb": modelHeader,
+              "x-goog-ext-525005358-jspb": `["${reqUUID}",1]`,
+            },
+            body: form.toString(),
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          if (firstByteTimer) {
+            clearTimeout(firstByteTimer);
+            firstByteTimer = null;
+          }
+          if (waitingHeartbeat) {
+            clearInterval(waitingHeartbeat);
+            waitingHeartbeat = null;
+          }
+          if (
+            res.type === "opaqueredirect" ||
+            (res.status >= 300 && res.status < 400) ||
+            res.status === 401 ||
+            res.status === 403
+          ) {
+            invalidateAppTokenCache(authSlot);
+            throw new Error("NEEDS_LOGIN: Google session expired during StreamGenerate.");
+          }
+          if (res.status === 429) {
+            try {
+              await res.body?.cancel?.();
+            } catch {
+              // ignore
+            }
+            throw new Error("QUOTA_LIMITED: StreamGenerate returned HTTP 429 (rate limited).");
+          }
+          parsed = await readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, emitProgress, streamState);
+        } catch (err) {
+          if (jobEntry?.cancelled) {
+            throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+          }
+          const abortReason = controller?.signal?.reason;
+          const abortReasonMsg =
+            abortReason instanceof Error
+              ? abortReason.message
+              : typeof abortReason === "string" && abortReason
+                ? abortReason
+                : "";
+          if (
+            abortReasonMsg ||
+            (err && (err.name === "AbortError" || /aborted/i.test(String(err.message || ""))))
+          ) {
+            const elapsed = Date.now() - startedAt;
+            if (abortReasonMsg.startsWith("FAST_TIMEOUT:")) {
+              throw new Error(`${abortReasonMsg} (elapsed ${elapsed}ms)`);
+            }
+            if (abortReasonMsg.startsWith("STREAM_IDLE_TIMEOUT:")) {
+              throw new Error(`FAST_TIMEOUT: ${abortReasonMsg} (elapsed ${elapsed}ms)`);
+            }
+            throw new Error(
+              `FAST_TIMEOUT: StreamGenerate aborted after ${elapsed}ms (timeoutMs=${timeoutMs}ms${abortReasonMsg ? `, reason=${abortReasonMsg}` : ""}).`,
+            );
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const isTransientNetworkError =
+            attempt === 0 &&
+            !streamState?.cid &&
+            (streamState?.totalBytes ?? 0) === 0 &&
+            !errMsg.startsWith("NEEDS_LOGIN:") &&
+            !errMsg.startsWith("QUOTA_LIMITED:") &&
+            /failed to fetch|network|econnreset|socket|load failed|err_connection/i.test(errMsg);
+          if (isTransientNetworkError) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+          throw err;
+        } finally {
+          if (firstByteTimer) clearTimeout(firstByteTimer);
+          if (waitingHeartbeat) clearInterval(waitingHeartbeat);
+          if (timer) clearTimeout(timer);
+          if (jobController?.signal && typeof jobController.signal.removeEventListener === "function") {
+            jobController.signal.removeEventListener("abort", onJobAbort);
+          }
+        }
+
+        const turnCid = normalizeConversationId(parsed.cid);
+        if (turnCid) activeCid = turnCid;
+
+        if ((res.status === 400 || parsed.xsrfError) && attempt === 0) {
+          if (!turnFollowUp && turnCid && (temporary || deferTemporaryDelete)) {
+            if (!temporary || await deleteOne(turnCid)) orphanIds.add(turnCid);
+          }
+          invalidateAppTokenCache(authSlot);
+          continue;
+        }
+        if (parsed.quotaError) {
+          throw new Error("QUOTA_LIMITED: Gemini Web reported rate limit or quota exhaustion.");
+        }
+        if (!res.ok) {
+          throw new Error(`FAST_PROTOCOL_MISMATCH: StreamGenerate returned HTTP ${res.status}.`);
+        }
+        const hasContentPayload =
+          Boolean(parsed.text) ||
+          parsed.generatedImages.length > 0 ||
+          Boolean(parsed.researchPlan) ||
+          parsed.artifacts.length > 0;
+        if (parsed.failureReply && !hasContentPayload) {
+          if (turnFollowUp) {
+            throw new Error("CURSOR_STALE: Multi-turn StreamGenerate cursor rejected by upstream.");
+          }
+          if (turnFiles.length > 0) {
+            throw new Error("FAST_UPLOAD_FALLBACK: Upstream rejected direct attachment frame.");
+          }
+          throw new Error("FAST_PROTOCOL_MISMATCH: StreamGenerate returned an upstream failure reply.");
+        }
+        const hasAnyPayload =
+          Boolean(parsed.text) ||
+          parsed.generatedImages.length > 0 ||
+          parsed.artifacts.length > 0 ||
+          (allowEmptyWithPlanOrArtifact && (Boolean(parsed.researchPlan) || Boolean(turnCid)));
+        if (!hasAnyPayload) {
+          if (turnFiles.length > 0) {
+            throw new Error(`FAST_UPLOAD_FALLBACK: StreamGenerate returned no content frame (${parsed.totalBytes} bytes).`);
+          }
+          throw new Error(`FAST_PROTOCOL_MISMATCH: StreamGenerate returned no content frame (${parsed.totalBytes} bytes).`);
+        }
+        return parsed;
+      }
+      throw new Error("FAST_PROTOCOL_MISMATCH: StreamGenerate exhausted XSRF retry.");
+    };
+
+    let parsed = await runStreamTurn({
+      turnPrompt: prompt,
+      turnFollowUp: isFollowUp
+        ? { wireCid: normFollowUpCid, rid: params.responseId, rcid: params.choiceId }
+        : null,
+      turnFiles: uploadedAttachments,
+      turnFeatureMode: featureModeNum,
+      allowEmptyWithPlanOrArtifact: feature === "deep_research" || feature === "canvas",
+      turnIdleTimeoutCapMs: feature === "deep_research" || mc.mode === 8 ? 180_000 : 120_000,
+    });
+
+    // Hydrate any artifact returned with an ID but deferred text
+    if (parsed.artifacts.length > 0) {
+      parsed.artifacts = await hydrateArtifactsIfNeeded(authSlot, parsed.artifacts);
+      const drArt = parsed.artifacts.find((a) => a.kind === "deep_research" && a.text?.trim());
+      if (drArt?.text?.trim()) {
+        parsed.text = drArt.text.trim();
+        parsed.sources = extractMarkdownLinksAsSources(
+          parsed.text,
+          mergeUniqueSources(parsed.sources, drArt.sources),
+        );
+      }
+      const canvasArt = parsed.artifacts.find((a) => (a.kind === "doc" || a.kind === "code") && a.text?.trim());
+      if (canvasArt?.text?.trim()) {
+        parsed.canvas = {
+          title: canvasArt.title,
+          content: canvasArt.text,
+          ...(canvasArt.language ? { language: canvasArt.language } : {}),
+        };
+        if (!parsed.text?.trim()) {
+          parsed.text = canvasArt.text.trim();
+        }
+      }
+    }
+
+    // Remy async subagent follow-up check: if a default/file turn returned only a short kickoff
+    // announcement while Gemini Web's cloud subagent is still running (conv.inProgress === true),
+    // poll zero-tab via hNvQHb until the final report is populated (within remaining deadline).
+    const remyKickoffRe =
+      /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once finished/i;
+    const remyCid = normalizeConversationId(parsed.cid) || activeCid;
+    if (
+      feature === "default" &&
+      remyCid &&
+      Date.now() + 8_000 < deadline &&
+      ((parsed.text.trim().length > 0 &&
+        parsed.text.trim().length < 240 &&
+        remyKickoffRe.test(parsed.text)) ||
+        (!parsed.text.trim() && parsed.thoughts.trim().length > 0))
+    ) {
+      let pollIter = 0;
+      while (Date.now() + 3_000 < deadline) {
+        if (jobEntry?.cancelled) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled during Remy subagent polling.");
+        }
+        let conv = null;
+        try {
+          conv = await fastGetConversation({
+            conversationId: remyCid,
+            lastNTurns: 3,
+            includeThoughts: true,
+            authUser: String(authSlot),
+          });
+        } catch {
+          break;
+        }
+        const latestTurn = conv?.turns?.[conv.turns.length - 1];
+        const latestText = (latestTurn?.assistantMarkdown || "").trim();
+        if (latestText.length > parsed.text.trim().length && !remyKickoffRe.test(latestText)) {
+          parsed.text = latestText;
+          if (latestTurn?.thoughts) parsed.thoughts = latestTurn.thoughts;
+          if (latestTurn?.sources?.length) {
+            parsed.sources = mergeUniqueSources(parsed.sources, latestTurn.sources);
+          }
+          if (latestTurn?.canvas) parsed.canvas = latestTurn.canvas;
+          if (latestTurn?.rid) parsed.rid = latestTurn.rid;
+          if (latestTurn?.rcid) parsed.rcid = latestTurn.rcid;
+          if (!conv?.inProgress) break;
+        } else if (!conv?.inProgress) {
+          break;
+        }
+        pollIter += 1;
+        emitProgress?.({
+          stage: "researching",
+          textChars: parsed.text.length,
+          thoughtChars: parsed.thoughts.length,
+          elapsedMs: Date.now() - startedAt,
+          cid: remyCid,
+        });
+        await abortableSleep(Math.min(pollIter < 4 ? 5_000 : 8_000, Math.max(1_000, deadline - Date.now())));
+      }
+    }
+
+    // Deep Research Plan Confirmation Flow (100% Zero-Tab!)
+    let drConfirmedOrExecuting = isConfirmingPlan;
+    if (feature === "deep_research" && !isConfirmingPlan && parsed.researchPlan) {
+      const hasCompletedDrReport = parsed.artifacts.some((a) => a.kind === "deep_research" && a.text?.trim());
+      const planCid = normalizeConversationId(parsed.cid) || activeCid;
+      if (!hasCompletedDrReport && planCid && parsed.rid && parsed.rcid) {
+        if (researchPlanAction === "pause") {
+          const planText = formatResearchPlanMarkdown(parsed.researchPlan, parsed.text);
+          const reportedModel = parsed.reportedModel || mc.requestedLabel;
+          return {
+            text: planText,
+            thoughts: parsed.thoughts || undefined,
+            awaitingResearchPlan: true,
+            researchPlan: parsed.researchPlan,
+            confirmQuery: parsed.researchPlan.confirmQuery,
+            requestedModel: params.model ? mc.requestedLabel : null,
+            reportedModel,
+            conversationId: planCid,
+            remoteConversationId: planCid,
+            authUser: String(authSlot),
+            responseId: parsed.rid,
+            choiceId: parsed.rcid,
+            temporaryActive: false,
+            url: `${base}/app/${planCid}`,
+          };
+        }
+
+        // auto_confirm: immediately confirm the proposed research plan in the same background conversation!
+        drConfirmedOrExecuting = true;
+        emitProgress?.({ stage: "confirming_research_plan", elapsedMs: Date.now() - startedAt });
+        parsed = await runStreamTurn({
+          turnPrompt: parsed.researchPlan.confirmQuery || "Start research",
+          turnFollowUp: {
+            wireCid: toWireConversationId(planCid),
+            rid: parsed.rid,
+            rcid: parsed.rcid,
+          },
+          turnFiles: [],
+          turnFeatureMode: FAST_FEATURE_MODE.deep_research,
+          allowEmptyWithPlanOrArtifact: true,
+          turnIdleTimeoutCapMs: 180_000,
+        });
+        if (parsed.artifacts.length > 0) {
+          parsed.artifacts = await hydrateArtifactsIfNeeded(authSlot, parsed.artifacts);
+          const drArt = parsed.artifacts.find((a) => a.kind === "deep_research" && a.text?.trim());
+          if (drArt?.text?.trim()) {
+            parsed.text = drArt.text.trim();
+            parsed.sources = extractMarkdownLinksAsSources(
+              parsed.text,
+              mergeUniqueSources(parsed.sources, drArt.sources),
+            );
+          }
+        }
+      }
+    }
+
+    // Fail fast if Deep Research Turn 1 returned neither a plan nor an artifact nor a real report
+    const drGenericErrorRe =
+      /having a hard time fulfilling|encountered an error doing what you asked|unusually high traffic|at full capacity|something went wrong/i;
+    if (
+      feature === "deep_research" &&
+      !drConfirmedOrExecuting &&
+      !parsed.researchPlan &&
+      parsed.artifacts.length === 0 &&
+      (!parsed.text || parsed.text.trim().length < 80 || drGenericErrorRe.test(parsed.text))
+    ) {
+      throw new Error(
+        `FAST_PROTOCOL_MISMATCH: Deep Research Turn 1 returned no research plan or report (${parsed.totalBytes} bytes).`,
+      );
+    }
+
+    // Background cloud completion polling for Deep Research:
+    // After Turn 2 ("Start research"), Gemini Web returns immediately with an async placeholder
+    // ("Great, I'm on it... You can leave this chat in the meantime.") and an artifactId ("im_...").
+    // Poll vCj0tc (GetArtifactVersion) + hNvQHb (ListConversationTurns) silently with ZERO tabs
+    // until Google's cloud Deep Research agent finishes populating the full report!
+    if (feature === "deep_research" && (drConfirmedOrExecuting || parsed.artifacts.length > 0)) {
+      const drCid = normalizeConversationId(parsed.cid) || activeCid;
+      const findDrArtifact = (arts) =>
+        (Array.isArray(arts) ? arts : []).find((a) => a.kind === "deep_research") ||
+        (Array.isArray(arts) ? arts : []).find((a) => a.artifactId);
+      const hasCompletedDrReport = () =>
+        parsed.artifacts.some((a) => a.kind === "deep_research" && a.text && a.text.trim().length > 100);
+      const hasPendingDrPlaceholder = () =>
+        parsed.artifacts.some((a) => a.artifactId && (!a.text || a.text.trim().length <= 100));
+      const looksIncompleteDr =
+        !hasCompletedDrReport() &&
+        Boolean(drCid) &&
+        (hasPendingDrPlaceholder() ||
+          !parsed.text ||
+          parsed.text.length < 400 ||
+          /starting research|i'm on it|you can leave this chat|take up to an hour|researching|working on|i'll get started|开始研究|正在研究/i.test(
+            parsed.text,
+          ));
+
+      if (looksIncompleteDr && drCid) {
+        let trackedArtifactId = findDrArtifact(parsed.artifacts)?.artifactId || null;
+        let pollIter = 0;
+        let lastObservedArtLen = 0;
+        let stableReportPolls = 0;
+        while (Date.now() < deadline) {
+          if (jobEntry?.cancelled) {
+            throw new Error("FAST_CANCELLED: Fast generation cancelled during Deep Research polling.");
+          }
+          emitProgress?.({
+            stage: "researching",
+            textChars: lastObservedArtLen,
+            elapsedMs: Date.now() - startedAt,
+          });
+          await abortableSleep(pollIter < 4 ? 4_000 : 6_000);
+          pollIter += 1;
+          if (jobEntry?.cancelled) {
+            throw new Error("FAST_CANCELLED: Fast generation cancelled during Deep Research polling.");
+          }
+
+          // Primary zero-tab check: direct vCj0tc GetArtifactVersion when artifactId is known
+          if (trackedArtifactId) {
+            try {
+              const art = await fastGetArtifact({
+                artifactId: trackedArtifactId,
+                authUser: String(authSlot),
+              });
+              const artText = (art?.text || "").trim();
+              if (artText.length > 100) {
+                parsed.text = artText;
+                parsed.artifacts = [art];
+                parsed.sources = extractMarkdownLinksAsSources(
+                  parsed.text,
+                  mergeUniqueSources(parsed.sources, art.sources),
+                );
+                if (artText.length === lastObservedArtLen) {
+                  stableReportPolls += 1;
+                  if (stableReportPolls >= 2) break;
+                } else {
+                  lastObservedArtLen = artText.length;
+                  stableReportPolls = 1;
+                }
+                continue;
+              }
+            } catch {
+              // Fall through to hNvQHb check
+            }
+          }
+
+          // Secondary check via hNvQHb (discover artifactId, detect completion/thoughts/sources/errors)
+          if (!trackedArtifactId || pollIter % 3 === 0) {
+            let conv;
+            try {
+              conv = await fastGetConversation({
+                conversationId: drCid,
+                lastNTurns: 5,
+                includeThoughts: true,
+                authUser: String(authSlot),
+              });
+            } catch {
+              continue;
+            }
+            const latestTurn = conv.turns?.[conv.turns.length - 1];
+            const foundArt = findDrArtifact(latestTurn?.artifacts);
+            if (foundArt?.artifactId && !trackedArtifactId) {
+              trackedArtifactId = foundArt.artifactId;
+            }
+            if (foundArt?.text && foundArt.text.trim().length > 100) {
+              const artText = foundArt.text.trim();
+              parsed.text = artText;
+              parsed.artifacts = latestTurn.artifacts;
+              parsed.sources = extractMarkdownLinksAsSources(
+                parsed.text,
+                mergeUniqueSources(parsed.sources, latestTurn.sources, foundArt.sources),
+              );
+              if (latestTurn.thoughts) parsed.thoughts = latestTurn.thoughts;
+              if (latestTurn.rid) parsed.rid = latestTurn.rid;
+              if (latestTurn.rcid) parsed.rcid = latestTurn.rcid;
+              if (artText.length === lastObservedArtLen) {
+                stableReportPolls += 1;
+                if (stableReportPolls >= 2) break;
+              } else {
+                lastObservedArtLen = artText.length;
+                stableReportPolls = 1;
+              }
+            } else if (
+              !trackedArtifactId &&
+              !conv.inProgress &&
+              latestTurn?.assistantMarkdown &&
+              latestTurn.assistantMarkdown.length > 400
+            ) {
+              parsed.text = latestTurn.assistantMarkdown;
+              parsed.sources = mergeUniqueSources(parsed.sources, latestTurn.sources);
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      (feature === "deep_research" || feature === "canvas") &&
+      !parsed.canvas &&
+      !parsed.artifacts.some((a) => a.text && a.text.trim().length > 100) &&
+      /^I (?:seem to be encountering|encountered) an error\b/i.test((parsed.text || "").trim())
+    ) {
+      throw new Error(`FAST_PROTOCOL_MISMATCH: Gemini rejected ${feature} fast-path request (${parsed.text.trim()}).`);
+    }
+
+    const images =
+      params.fetchImages && parsed.generatedImages.length > 0
+        ? await fetchGeneratedImagesZeroTab(parsed.generatedImages, jobController?.signal ?? null)
+        : parsed.generatedImages.map((img) => ({
+            url: img.url,
+            alt: img.alt || undefined,
+            width: 0,
+            height: 0,
+          }));
+
+    const reportedModel = parsed.reportedModel || mc.requestedLabel;
+    const modelDowngraded = detectModelDowngrade(mc, parsed.reportedModel);
+    const cleanCid = normalizeConversationId(parsed.cid) || activeCid;
+    const temporaryDeleteError = temporary && cleanCid && !deferTemporaryDelete
+      ? await deleteOne(cleanCid)
+      : null;
+    if (cleanCid) orphanIds.delete(cleanCid);
+    return {
+      text: parsed.text,
+      thoughts: parsed.thoughts || undefined,
+      ...(parsed.sources.length > 0 ? { sources: parsed.sources } : {}),
+      ...(parsed.canvas ? { canvas: parsed.canvas } : {}),
+      ...(images.length > 0 ? { images } : {}),
+      requestedModel: params.model ? mc.requestedLabel : null,
+      reportedModel,
+      ...(modelDowngraded ? { modelDowngraded: true } : {}),
+      conversationId: temporary ? null : cleanCid,
+      remoteConversationId: cleanCid,
+      authUser: String(authSlot),
+      ...(temporaryDeleteError ? { temporaryDeleteError } : {}),
+      ...(orphanIds.size > 0 ? { orphanConversationIds: [...orphanIds] } : {}),
+      responseId: parsed.rid,
+      choiceId: parsed.rcid,
+      temporaryActive: temporary,
+      url: temporary || !cleanCid ? `${base}/app` : `${base}/app/${cleanCid}`,
+    };
+  } catch (err) {
+    const cleanCid = normalizeConversationId(streamState?.cid) || activeCid;
+    if (!isFollowUp && cleanCid) {
+      if (deferTemporaryDelete) {
+        // Always delegate disposable cleanup to Node's durable CleanupQueue (handles backend race retries).
+        orphanIds.add(cleanCid);
+      } else if (temporary) {
+        if (await deleteOne(cleanCid)) orphanIds.add(cleanCid);
+      } else {
+        // Brand-new sessionKey Turn-1 failed/cancelled before upsert -> report cid so Node tracks/cleans it.
+        orphanIds.add(cleanCid);
+      }
+    }
+    if (orphanIds.size > 0) {
+      const marker = [...orphanIds].map((id) => `[MCP_ORPHAN_CID:${id}]`).join(" ");
+      const message = err instanceof Error ? err.message : String(err);
+      throw new Error(`${message} ${marker} [MCP_ORPHAN_AUTH_USER:${authSlot}]`, { cause: err });
+    }
+    throw err;
+  } finally {
+    if (jobKey && activeFastControllers.get(jobKey) === jobEntry) {
+      activeFastControllers.delete(jobKey);
+    }
+  }
+}
+
+async function handleRpcMethod(method, params, emitProgress = null) {
+  const skipIdleTouch =
+    method === "close_managed_tab" ||
+    method === "get_usage" ||
+    method === "fast_generate" ||
+    method === "cancel_fast_generate" ||
+    method === "fast_list_models" ||
+    method === "fast_list_gems" ||
+    method === "fast_list_conversations" ||
+    method === "fast_get_conversation" ||
+    method === "fast_get_artifact" ||
+    method === "fast_delete_conversations";
+  const slot = normalizeTabSlot(params?.tabSlot);
+  inFlightRpcCount += 1;
+  if (!skipIdleTouch) {
+    const now = Date.now();
+    if (slot !== "default") slotLastActivityMs.set(slot, now);
+    await recordRpcActivity(now);
+  }
+  try {
+    return await dispatchRpcMethod(method, params, emitProgress);
+  } finally {
+    inFlightRpcCount -= 1;
+    if (!skipIdleTouch) {
+      const now = Date.now();
+      if (slot !== "default") slotLastActivityMs.set(slot, now);
+      await recordRpcActivity(now);
+    }
+  }
+}
+
+async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
+  const tabSlot = normalizeTabSlot(params.tabSlot);
+  switch (method) {
+    case "ensure_ready": {
+      if (tabSlot === "default" && params.authUser !== undefined) sessionAuthUser = params.authUser;
+      let tab = await ensureManagedTab({
+        navigateIfNeeded: params.navigateIfNeeded !== false,
+        bringToFront: false,
+        authUser: params.authUser,
+        forceReload: Boolean(params.forceReload),
+        tabSlot,
+      });
+      if (isErrorPageUrl(tab.url || "") && params.forceReload) {
+        tab = await resetManagedTab(tabSlot);
+      }
+      if (isErrorPageUrl(tab.url || "")) {
+        throw new Error(`FRONTEND_NOT_LOADED: Gemini page failed to load in Chrome (${tab.url}).`);
+      }
+      return { tabId: tab.id, url: tab.url || "" };
+    }
+
+    case "reset_managed_tab": {
+      const tab = await resetManagedTab(tabSlot);
+      return { tabId: tab.id, url: tab.url || "" };
+    }
+
+    case "close_managed_tab": {
+      return closeManagedTab(params.tabSlot, Boolean(params.allSlots));
+    }
+
+    case "get_usage": {
+      return fetchGeminiUsage(params);
+    }
+
+    case "fast_generate": {
+      return fastGenerate(params, emitProgress);
+    }
+
+    case "fast_delete_conversations": {
+      return fastDeleteConversations(params);
+    }
+
+    case "cancel_fast_generate": {
+      return cancelFastGenerateJob(params.jobId);
+    }
+
+    case "fast_list_models": {
+      return fastListModels(params);
+    }
+
+    case "fast_list_gems": {
+      return fastListGems(params);
+    }
+
+    case "fast_list_notebooks": {
+      return fastListNotebooks(params);
+    }
+
+    case "fast_list_tasks": {
+      return fastListTasks(params);
+    }
+
+    case "fast_manage_task": {
+      return fastManageTask(params);
+    }
+
+    case "fast_list_conversations": {
+      return fastListConversations(params);
+    }
+
+    case "fast_get_conversation": {
+      return fastGetConversation(params);
+    }
+
+    case "fast_get_artifact": {
+      return fastGetArtifact(params);
+    }
+
+    case "diag_dom": {
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
+      const [probe] = await withBoundedTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: "MAIN",
+          func: () => {
+            const composer = document.querySelector('rich-textarea div.ql-editor[contenteditable="true"]');
+            const sendHost = document.querySelector("gem-icon-button.send-button");
+            const modeBtn = document.querySelector(
+              'input-area-v2 button.input-area-switch, bard-mode-switcher button, [data-test-id="bard-mode-menu-button"]',
+            );
+            return {
+              url: location.href,
+              readyState: document.readyState,
+              hidden: document.hidden,
+              currentModel: (modeBtn?.textContent || "").replace(/\s+/g, " ").trim() || null,
+              composerLen: (composer?.innerText || "").trim().length,
+              sendClasses: sendHost?.className || null,
+              userQueries: document.querySelectorAll("user-query").length,
+              modelResponses: document.querySelectorAll("model-response").length,
+            };
+          },
+        }),
+        8000,
+        "executeScript(diag_dom)",
+      );
+      return probe?.result ?? null;
+    }
+
+    case "inspect_session":
+      return inspectManagedTab(false, tabSlot);
+
+    case "poll_turn_state":
+      return inspectManagedTab(true, tabSlot);
+
+    case "start_new_chat": {
+      if (tabSlot === "default") sessionAuthUser = params.authUser;
+      const tab = await ensureManagedTab({
+        navigateIfNeeded: true,
+        bringToFront: false,
+        authUser: params.authUser,
+        tabSlot,
+      });
+      const appUrl = buildAppBaseUrl(params.authUser ?? sessionAuthUser ?? (await getSettings()).authUser);
+      const request = {
+        action: "start_new_chat",
+        temporary: Boolean(params.temporary),
+        appUrl,
+        permitNavigation: true,
+      };
+      let res = await sendToContentScript(tab, request);
+      if (res.freshChatNavigationRequired) {
+        const currentTab = await chrome.tabs.get(tab.id);
+        const session = await sendToContentScript(currentTab, { action: "inspect_session" });
+        if (session.__offOriginGate) {
+          return { gateSnapshot: session.__offOriginGate, temporaryActive: false };
+        }
+        if (session.status === "needs_login" || session.status === "needs_human_verification") {
+          return { gateSnapshot: session, temporaryActive: false };
+        }
+        const freshTab = await navigateManagedTab(currentTab, appUrl);
+        res = await sendToContentScript(freshTab, { ...request, afterNavigation: true });
+      }
+      if (res.__offOriginGate) {
+        return { gateSnapshot: res.__offOriginGate, temporaryActive: false };
+      }
+      return res;
+    }
+
+    case "open_conversation": {
+      if (tabSlot === "default" && params.authUser !== undefined) sessionAuthUser = params.authUser;
+      const tab = await ensureManagedTab({
+        navigateIfNeeded: true,
+        bringToFront: false,
+        authUser: params.authUser,
+        tabSlot,
+      });
+      const targetUrl = params.url;
+      const targetId = params.id;
+      const currentUrl = tab.url || "";
+      if (isGeminiOrigin(currentUrl) && extractConversationId(currentUrl) === targetId) {
+        await sendToContentScript(tab, { action: "wait_for_conversation_ready", id: targetId }).catch(() => {});
+        return { id: targetId, url: currentUrl };
+      }
+
+      // First try SPA navigation via content script
+      const spaRes = await sendToContentScript(tab, {
+        action: "click_conversation_link",
+        id: targetId,
+      });
+      if (spaRes.__offOriginGate) {
+        return { gateSnapshot: spaRes.__offOriginGate };
+      }
+      let refreshed = await chrome.tabs.get(tab.id);
+      if (!spaRes?.navigated || extractConversationId(refreshed.url || "") !== targetId) {
+        refreshed = await navigateManagedTab(refreshed, targetUrl);
+      }
+      const refreshedUrl = refreshed.url || "";
+      const offOrigin = classifyOffOriginUrl(refreshedUrl);
+      if (offOrigin) {
+        return { gateSnapshot: offOrigin };
+      }
+      if (extractConversationId(refreshedUrl) !== targetId) {
+        if (isGeminiOrigin(refreshedUrl) && !extractConversationId(refreshedUrl)) {
+          throw new Error(
+            `CONVERSATION_NOT_FOUND: Conversation "${targetId}" does not exist or was deleted on Gemini Web (redirected to "${refreshedUrl}").`,
+          );
+        }
+        throw new Error(
+          `Failed to confirm navigation to conversation "${targetId}" (active URL: "${refreshedUrl}").`,
+        );
+      }
+      const readyRes = await sendToContentScript(refreshed, { action: "wait_for_conversation_ready", id: targetId }).catch(() => null);
+      if (readyRes?.notFound) {
+        throw new Error(
+          `CONVERSATION_NOT_FOUND: Conversation "${targetId}" does not exist or was deleted on Gemini Web.`,
+        );
+      }
+      return { id: targetId, url: refreshedUrl };
+    }
+
+    case "upload_files": {
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
+      await ensureManagedScripts(tab).catch(() => {});
+      await withBoundedTimeout(
+        chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: "MAIN",
+          func: (files) => {
+            window.__geminiMcpPendingFiles = Array.isArray(files) ? files : [];
+          },
+          args: [params.files || []],
+        }),
+        7000,
+        "executeScript(stageUploadFiles)",
+      ).catch(() => {});
+      const res = await sendToContentScript(tab, { action: method, ...params });
+      if (res.__offOriginGate) {
+        return { gateSnapshot: res.__offOriginGate };
+      }
+      return res;
+    }
+
+    case "list_conversations":
+    case "list_models":
+    case "select_model":
+    case "set_feature":
+    case "submit_prompt":
+    case "confirm_research_plan":
+    case "stop_generation":
+    case "probe_stream":
+    case "extract_raw_turn":
+    case "extract_raw_conversation": {
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
+      const res = await sendToContentScript(tab, { action: method, ...params });
+      if (res.__offOriginGate) {
+        return { gateSnapshot: res.__offOriginGate };
+      }
+      return res;
+    }
+
+    case "reload_extension": {
+      setTimeout(() => {
+        chrome.runtime.reload();
+      }, 60);
+      return { reloading: true };
+    }
+
+    case "capture_screenshot": {
+      // Minimal-permission MV3 extension intentionally omits <all_urls>/activeTab
+      // so it can never capture the user's personal active tab.
+      throw new Error(
+        "EXTENSION_SCREENSHOT_UNSUPPORTED: Screenshot capture is disabled in minimal-permission extension mode to guarantee personal tab privacy. Click 'Jump to Gemini Tab' in the extension popup to view it directly, or use Playwright/CDP driver for automated screenshots.",
+      );
+    }
+
+    default:
+      throw new Error(`Unknown extension RPC method: "${method}"`);
+  }
+}
+
+// --- WebSocket Connection & Mutual HMAC Handshake ---
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const baseDelay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(reconnectAttempt, 5)));
+  const jitter = Math.floor(Math.random() * 500);
+  reconnectAttempt++;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectBridge();
+  }, baseDelay + jitter);
+}
+
+function closeSocket() {
+  socketAuthenticated = false;
+  if (socket) {
+    try {
+      socket.close();
+    } catch {
+      // ignore
+    }
+    socket = null;
+  }
+}
+
+async function connectBridge() {
+  const settings = await getSettings();
+  if (!settings.enabled || !settings.token) {
+    closeSocket();
+    lastConnectionError = !settings.enabled ? "Paused by user" : "Pairing token not configured";
+    await updateBadge("disconnected");
+    return;
+  }
+
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+    const now = Date.now();
+    const stuckConnecting = !socketAuthenticated && now - socketCreatedAtMs > 10_000;
+    const silentZombie = socketAuthenticated && lastSocketInboundMs > 0 && now - lastSocketInboundMs > 65_000;
+    if (!stuckConnecting && !silentZombie) {
+      return;
+    }
+    closeSocket();
+  }
+
+  const wsUrl = `ws://127.0.0.1:${settings.port}/gemini-mcp`;
+  let ws;
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch (err) {
+    lastConnectionError = err instanceof Error ? err.message : String(err);
+    await updateBadge("disconnected");
+    scheduleReconnect();
+    return;
+  }
+
+  socket = ws;
+  socketAuthenticated = false;
+  socketCreatedAtMs = Date.now();
+  lastSocketInboundMs = socketCreatedAtMs;
+  let pendingClientNonce = null;
+  let pendingServerNonce = null;
+
+  ws.addEventListener("open", () => {
+    lastConnectionError = null;
+  });
+
+  ws.addEventListener("message", async (event) => {
+    if (socket !== ws) return;
+    lastSocketInboundMs = Date.now();
+    let msg;
+    try {
+      msg = JSON.parse(String(event.data));
+    } catch {
+      return;
+    }
+
+    // Step 1 of mutual auth: server sends { type: "challenge", serverNonce }
+    if (msg.type === "challenge" && typeof msg.serverNonce === "string") {
+      pendingServerNonce = msg.serverNonce;
+      pendingClientNonce = randomNonceHex(24);
+      const clientProof = await hmacSha256Hex(
+        settings.token,
+        `client-auth:${pendingServerNonce}:${pendingClientNonce}`,
+      );
+      ws.send(
+        JSON.stringify({
+          type: "auth",
+          clientNonce: pendingClientNonce,
+          proof: clientProof,
+          extensionVersion: chrome.runtime.getManifest().version,
+        }),
+      );
+      return;
+    }
+
+    // Step 2 of mutual auth: server sends { type: "auth_ok", proof }
+    if (msg.type === "auth_ok" && typeof msg.proof === "string" && pendingServerNonce && pendingClientNonce) {
+      const expectedServerProof = await hmacSha256Hex(
+        settings.token,
+        `server-auth:${pendingServerNonce}:${pendingClientNonce}`,
+      );
+      if (!timingSafeHexEqual(msg.proof, expectedServerProof)) {
+        lastConnectionError = "Server HMAC verification failed";
+        ws.close(4003, "Invalid server proof");
+        return;
+      }
+      socketAuthenticated = true;
+      reconnectAttempt = 0;
+      lastConnectionError = null;
+      await updateBadge("connected");
+      void Promise.resolve(recycleIdleManagedTab()).catch(() => {});
+      void fetchGeminiUsage({}).catch(() => {});
+      return;
+    }
+
+    if (!socketAuthenticated) return;
+
+    // Keepalive ping/pong (resets Chrome 116+ MV3 Service Worker idle timer)
+    if (msg.type === "ping") {
+      ws.send(JSON.stringify({ type: "pong", ts: msg.ts ?? Date.now() }));
+      return;
+    }
+
+    // RPC request from Node MCP server
+    if (msg.type === "rpc" && typeof msg.id === "string" && typeof msg.method === "string") {
+      const emitProgress = (progress) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "rpc_progress", id: msg.id, progress }));
+        }
+      };
+      try {
+        const result = await handleRpcMethod(msg.method, msg.params || {}, emitProgress);
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "rpc_result", id: msg.id, ok: true, result }));
+        } else if (
+          msg.method === "fast_generate" &&
+          result &&
+          typeof result === "object" &&
+          result.remoteConversationId &&
+          (msg.params?.temporary !== false || msg.params?.deferTemporaryDelete)
+        ) {
+          void fastDeleteConversations({
+            conversationIds: [result.remoteConversationId],
+            authUser: result.authUser ?? msg.params?.authUser,
+          }).catch(() => {});
+        }
+      } catch (err) {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: "rpc_result",
+              id: msg.id,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }
+      }
+    }
+  });
+
+  ws.addEventListener("close", (ev) => {
+    if (socket !== ws) return;
+    socket = null;
+    socketAuthenticated = false;
+    lastConnectionError = ev.reason || `Disconnected (code ${ev.code})`;
+    void updateBadge(ev.code === 4001 || ev.code === 4003 ? "gate_warning" : "disconnected");
+    scheduleReconnect();
+  });
+
+  ws.addEventListener("error", () => {
+    if (socket !== ws) return;
+    lastConnectionError = `Unable to reach 127.0.0.1:${settings.port}`;
+  });
+}
+
+// --- Extension Lifecycle & Popup Messaging ---
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  void connectBridge();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  void connectBridge();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === RECONNECT_ALARM) {
+    void connectBridge();
+    void Promise.resolve(recycleIdleManagedTab()).catch(() => {});
+  }
+});
+
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.status === "loading" || change.discarded) {
+    managedScriptsByTabId.delete(tabId);
+    if (managedScripts?.tabId === tabId) managedScripts = null;
+  }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  managedScriptsByTabId.delete(tabId);
+  if (tabId === activeManagedTabId) {
+    void withTabLifecycle(async () => {
+      if (tabId === activeManagedTabId) await setManagedTabId(null);
+    });
+  }
+  for (const [slot, id] of slotManagedTabs.entries()) {
+    if (id === tabId) {
+      void withTabLifecycle(async () => {
+        if (slotManagedTabs.get(slot) === tabId) await setManagedTabId(null, slot);
+      }, slot);
+    }
+  }
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  (async () => {
+    if (message?.type === "popup_get_state") {
+      const settings = await getSettings();
+      const tab = await withTabLifecycle(findExistingManagedTab);
+      sendResponse({
+        connected: socketAuthenticated,
+        status: lastStatusSummary,
+        error: lastConnectionError,
+        settings: {
+          enabled: settings.enabled,
+          port: settings.port,
+          hasToken: settings.token.length > 0,
+          tokenPreview: settings.token ? `${settings.token.slice(0, 6)}...` : "",
+          authUser: settings.authUser,
+        },
+        managedTab: tab ? { id: tab.id, url: tab.url || "", title: tab.title || "" } : null,
+      });
+      return;
+    }
+
+    if (message?.type === "popup_save_settings") {
+      const next = {
+        enabled: Boolean(message.enabled),
+        port: Number.parseInt(String(message.port), 10) || DEFAULT_SETTINGS.port,
+        authUser: typeof message.authUser === "string" ? message.authUser.trim() : "",
+      };
+      if (typeof message.token === "string" && message.token.trim().length > 0) {
+        const rawInput = message.token.trim();
+        // Support pasting full bridge.json directly into the token input
+        if (rawInput.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(rawInput);
+            if (typeof parsed.token === "string" && parsed.token.trim()) {
+              next.token = parsed.token.trim();
+            }
+            if (Number.isInteger(parsed.port) && parsed.port >= 1024 && parsed.port <= 65535) {
+              next.port = parsed.port;
+            }
+            if (typeof parsed.authUser === "string") {
+              next.authUser = parsed.authUser.trim();
+            }
+          } catch {
+            next.token = rawInput;
+          }
+        } else {
+          next.token = rawInput;
+        }
+      }
+      await chrome.storage.local.set(next);
+      reconnectAttempt = 0;
+      closeSocket();
+      await connectBridge();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message?.type === "popup_import_json") {
+      let parsed;
+      try {
+        parsed = JSON.parse(String(message.jsonText || ""));
+      } catch {
+        sendResponse({ ok: false, error: "Selected file is not valid JSON." });
+        return;
+      }
+      if (!parsed || typeof parsed !== "object" || typeof parsed.token !== "string" || !parsed.token.trim()) {
+        sendResponse({ ok: false, error: "Config JSON is missing a valid 'token' field." });
+        return;
+      }
+      const next = {
+        enabled: true,
+        token: parsed.token.trim(),
+        port:
+          Number.isInteger(parsed.port) && parsed.port >= 1024 && parsed.port <= 65535
+            ? parsed.port
+            : DEFAULT_SETTINGS.port,
+        authUser: typeof parsed.authUser === "string" ? parsed.authUser.trim() : "",
+      };
+      await chrome.storage.local.set(next);
+      reconnectAttempt = 0;
+      closeSocket();
+      await connectBridge();
+      sendResponse({ ok: true, port: next.port });
+      return;
+    }
+
+    if (message?.type === "popup_reload_local_config") {
+      const loaded = await loadBundledLocalConfig(true);
+      if (!loaded) {
+        sendResponse({ ok: false, error: "Bundled local-config.json not found. Run 'npm run setup' or import bridge.json." });
+        return;
+      }
+      reconnectAttempt = 0;
+      closeSocket();
+      await connectBridge();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message?.type === "popup_jump_tab") {
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: true });
+      sendResponse({ ok: true, tabId: tab.id });
+      return;
+    }
+
+    if (message?.type === "popup_reset_tab") {
+      const tab = await resetManagedTab();
+      sendResponse({ ok: true, tabId: tab.id });
+      return;
+    }
+
+    if (message?.type === "sw_sleep") {
+      const ms = Math.min(30_000, Math.max(0, Number(message.ms) || 0));
+      await new Promise((r) => setTimeout(r, ms));
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (message?.type === "popup_reconnect") {
+      reconnectAttempt = 0;
+      closeSocket();
+      await connectBridge();
+      sendResponse({ ok: true });
+      return;
+    }
+
+    sendResponse({ ok: false, error: "Unknown popup message" });
+  })().catch((err) => {
+    sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
+  });
+  return true;
+});
+
+// Attempt initial connect on service worker wake
+chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+void connectBridge();

@@ -157,7 +157,11 @@ export function canonicalizePath(targetPath: string): string {
 }
 
 function normalizeForComparison(p: string, platform: NodeJS.Platform): string {
-  const canonical = canonicalizePath(p).replace(/[\\/]+$/, "");
+  const pathLib = platform === "win32" ? path.win32 : path.posix;
+  const canonical =
+    platform === process.platform
+      ? canonicalizePath(p).replace(/[\\/]+$/, "")
+      : pathLib.resolve(p).replace(/[\\/]+$/, "");
   return platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
@@ -166,33 +170,34 @@ export function validateUserDataDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const resolved = path.resolve(rawDir);
+  const pathLib = platform === "win32" ? path.win32 : path.posix;
+  const resolved = pathLib.resolve(rawDir);
   const candidate = normalizeForComparison(resolved, platform);
 
   const forbiddenRoots: string[] = [];
   if (platform === "win32") {
-    const localAppData = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const localAppData = env.LOCALAPPDATA || pathLib.join(os.homedir(), "AppData", "Local");
     forbiddenRoots.push(
-      path.join(localAppData, "Google", "Chrome", "User Data"),
-      path.join(localAppData, "Microsoft", "Edge", "User Data"),
-      path.join(localAppData, "Chromium", "User Data"),
+      pathLib.join(localAppData, "Google", "Chrome", "User Data"),
+      pathLib.join(localAppData, "Microsoft", "Edge", "User Data"),
+      pathLib.join(localAppData, "Chromium", "User Data"),
     );
   } else if (platform === "darwin") {
     forbiddenRoots.push(
-      path.join(os.homedir(), "Library", "Application Support", "Google", "Chrome"),
-      path.join(os.homedir(), "Library", "Application Support", "Microsoft Edge"),
+      pathLib.join(os.homedir(), "Library", "Application Support", "Google", "Chrome"),
+      pathLib.join(os.homedir(), "Library", "Application Support", "Microsoft Edge"),
     );
   } else {
     forbiddenRoots.push(
-      path.join(os.homedir(), ".config", "google-chrome"),
-      path.join(os.homedir(), ".config", "chromium"),
-      path.join(os.homedir(), ".config", "microsoft-edge"),
+      pathLib.join(os.homedir(), ".config", "google-chrome"),
+      pathLib.join(os.homedir(), ".config", "chromium"),
+      pathLib.join(os.homedir(), ".config", "microsoft-edge"),
     );
   }
 
   for (const root of forbiddenRoots) {
     const normRoot = normalizeForComparison(root, platform);
-    if (candidate === normRoot || candidate.startsWith(normRoot + path.sep)) {
+    if (candidate === normRoot || candidate.startsWith(normRoot + pathLib.sep)) {
       throw new Error(
         `Refusing to use default browser profile directory "${resolved}" as GEMINI_USER_DATA_DIR. ` +
           `Use a dedicated profile directory (or attach via GEMINI_DRIVER=extension / GEMINI_CDP_URL).`,

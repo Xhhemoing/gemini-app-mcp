@@ -3,7 +3,7 @@ import { combinedSelector, SELECTORS } from "../browser/selectors.js";
 import {
   extractConversationIdFromUrl,
   isConfiguredOrigin,
-} from "../browser/session-manager.js";
+} from "../core/primitives.js";
 import type { ConversationSummary } from "../types.js";
 
 export async function ensureSidebarOpen(page: Page): Promise<boolean> {

@@ -492,7 +492,7 @@ it("executes direct StreamGenerate fast_generate without opening tabs, parses mo
   });
   const streamReq = seenRequests.find((r) => r.url.includes("StreamGenerate"));
   expect(streamReq?.headers?.["x-goog-ext-525001261-jspb"]).toContain("95a4c0abcba24364");
-  expect(streamReq?.headers?.["x-goog-ext-525001261-jspb"]).toContain(",8,1,");
+  expect(streamReq?.headers?.["x-goog-ext-525001261-jspb"]).toContain(",8,2,");
   expect(seenRequests.some((r) => r.url.includes("rpcids=GzXR5e"))).toBe(true);
 });
 
@@ -975,13 +975,14 @@ it("handles fast_delete_conversations normalization, XSRF retry, wrb.fr null suc
   expect(delReq.some((r) => decodeURIComponent(r.body).includes("c_convA"))).toBe(true);
   expect(delReq.some((r) => decodeURIComponent(r.body).includes("c_convB"))).toBe(true);
 
-  // 2. Stream timeout/abort captures streamState.cid and cleans it up without masking FAST_TIMEOUT
-  await expect(
-    vm.runInContext(
-      `handleRpcMethod("fast_generate", { prompt: "abort test", temporary: true, timeoutMs: 10000 });`,
-      context,
-    ),
-  ).rejects.toThrow(/FAST_TIMEOUT:/);
+  // 2. Stream timeout/abort after partial text preserves partial content while still cleaning up temporary CID
+  const partialRes = (await vm.runInContext(
+    `handleRpcMethod("fast_generate", { prompt: "abort test", temporary: true, timeoutMs: 10000 });`,
+    context,
+  )) as { text: string; partial?: boolean; partialTimeoutReason?: string };
+  expect(partialRes.text).toBe("partial");
+  expect(partialRes.partial).toBe(true);
+  expect(partialRes.partialTimeoutReason).toMatch(/FAST_TIMEOUT:/);
   expect(calls.some((c) => c.url.includes("rpcids=GzXR5e") && decodeURIComponent(c.body).includes("c_aborted123"))).toBe(true);
 });
 
@@ -1482,7 +1483,7 @@ it("prevents idle Chrome lag: page-awake stays native when visible+unfocused and
   expect(linkQuerySpy).not.toHaveBeenCalled();
 });
 
-it("defaults omitted model to Neon (never Hydrogen), mounts notebookIds in field 12, and runs NXpLKc / XPSWpd / Jba3ib zero-tab", async () => {
+it("defaults omitted model to Carbon with high thinking (never Hydrogen), mounts notebookIds in field 12, and runs NXpLKc / XPSWpd / Jba3ib zero-tab", async () => {
   const source = await readFile("extension/background.js", "utf8");
   const noListener = { addListener: () => {} };
   const streamPayloads: unknown[][] = [];
@@ -1502,7 +1503,7 @@ it("defaults omitted model to Neon (never Hydrogen), mounts notebookIds in field
       const sp = new URLSearchParams(body);
       const outer = JSON.parse(sp.get("f.req") || "[]");
       streamPayloads.push(JSON.parse(outer[1]));
-      const inner = [null, ["c_nb_1", "r_nb_1"], null, null, [["rc_nb_1", ["Grounded on notebook"]]], "e6fa609c3fa255c0", null, null, "4 Neon"];
+      const inner = [null, ["c_nb_1", "r_nb_1"], null, null, [["rc_nb_1", ["Grounded on notebook"]]], "95a4c0abcba24364", null, null, "4 Carbon"];
       return {
         ok: true,
         status: 200,
@@ -1587,14 +1588,23 @@ it("defaults omitted model to Neon (never Hydrogen), mounts notebookIds in field
 
   vm.runInContext(source, context);
 
-  // 1. Omitted model defaults to Neon (mode 3, never Hydrogen) & mounts notebookIds in inner[0][3] field 12
+  // 1. Omitted model defaults to Carbon (mode 8, high thinking think=2, never Hydrogen) & mounts notebookIds in inner[0][3] field 12
   const genRes = (await vm.runInContext(
     `handleRpcMethod("fast_generate", { prompt: "Review architecture", notebookIds: ["nb_arch_1"], temporary: true });`,
     context,
   )) as { text: string; reportedModel: string };
   expect(tabsCreate).not.toHaveBeenCalled();
   expect(genRes.text).toBe("Grounded on notebook");
-  expect(streamPayloads[0][79]).toBe(3); // Neon mode=3 (never Hydrogen/FlashLite)
+  expect(streamPayloads[0][79]).toBe(8); // Carbon mode=8 (never Hydrogen/FlashLite)
+  expect(streamPayloads[0][80]).toBe(2); // High thinking by default
+  expect(streamPayloads[0][96]).toBe(1);
+  // Explicit -medium and -low overrides still work; Auto also routes to Carbon high
+  const cfgAuto = vm.runInContext(`resolveFastModelConfig("Auto")`, context) as { mode: number; think: number };
+  const cfgMed = vm.runInContext(`resolveFastModelConfig("Carbon-medium")`, context) as { mode: number; think: number };
+  const cfgLow = vm.runInContext(`resolveFastModelConfig("Neon-low")`, context) as { mode: number; think: number };
+  expect(cfgAuto).toMatchObject({ mode: 8, think: 2 });
+  expect(cfgMed).toMatchObject({ mode: 8, think: 4 });
+  expect(cfgLow).toMatchObject({ mode: 3, think: 1 });
   const fileSlot = (streamPayloads[0][0] as unknown[])[3] as unknown[][];
   expect(fileSlot).toHaveLength(1);
   expect(fileSlot[0][11]).toEqual([["nb_arch_1"]]);
@@ -1921,4 +1931,91 @@ it("v2.10: parses real nQd oneof task statuses/timestamps, defaults weekly daysO
   const updatePayload = rpcCalls.find((c) => c.rpc === "HRoTod")?.payload as unknown[];
   expect(updatePayload[0]).toBe("task_weekly_1");
   expect(updatePayload[2]).toEqual([["scheduled_task.title", "scheduled_task.query", "schedules"]]);
+});
+
+it("preserves partial streamed text on timeout, trims inline preview when saveToFile is set, and balances authUserPool", async () => {
+  const dir = await mkdtemp(path.join("test", ".gemini-opt-"));
+  const store = new SessionStore(path.join(dir, "sessions.json"));
+  const savePath = path.join(dir, "report.md");
+  const seenAuthUsers: Array<string | undefined> = [];
+  const longText = "A".repeat(4_000);
+
+  let callNum = 0;
+  const manager = new JobManager(
+    {
+      connectionMode: "extension",
+      config: {
+        appUrl: "https://gemini.google.com/app",
+        quiescenceMs: 100,
+        authUserPool: ["0", "1"],
+      },
+      fastGenerate: vi.fn(async (params: { authUser?: string; prompt: string }) => {
+        seenAuthUsers.push(params.authUser);
+        callNum += 1;
+        if (params.prompt === "quota-hit") {
+          throw new Error("QUOTA_LIMITED: HTTP 429");
+        }
+        if (params.prompt === "partial-timeout") {
+          return {
+            text: longText,
+            requestedModel: "Carbon",
+            reportedModel: "4 Carbon",
+            conversationId: null,
+            remoteConversationId: "cid_partial_1",
+            authUser: params.authUser ?? "0",
+            temporaryActive: true,
+            partial: true,
+            partialTimeoutReason: "FAST_TIMEOUT: StreamGenerate exceeded timeoutMs (420000ms).",
+            url: "https://gemini.google.com/app",
+          };
+        }
+        return {
+          text: longText,
+          requestedModel: "Carbon",
+          reportedModel: "4 Carbon",
+          conversationId: null,
+          remoteConversationId: `cid_${callNum}`,
+          authUser: params.authUser ?? "0",
+          temporaryActive: true,
+          url: "https://gemini.google.com/app",
+        };
+      }),
+      deleteConversations: vi.fn(async (ids: string[]) => ({ deleted: ids, failed: [] })),
+    } as unknown as GeminiDriver,
+    store,
+  );
+
+  try {
+    // 1. Partial timeout preserves text, saves full report to disk, and trims inline preview to 2500 chars
+    const partialRes = await manager.submitAsk({
+      prompt: "partial-timeout",
+      saveToFile: savePath,
+      overwriteSaveFile: true,
+      wait: true,
+    });
+    expect(partialRes.ok).toBe(true);
+    expect(partialRes.job?.status).toBe("timed_out");
+    expect(partialRes.job?.response?.partial).toBe(true);
+    expect(partialRes.job?.response?.timedOut).toBe(true);
+    expect(partialRes.job?.response?.truncated).toBe(true);
+    expect(partialRes.job?.response?.markdown.length).toBeLessThan(2_700);
+    const savedOnDisk = await readFile(savePath, "utf8");
+    expect(savedOnDisk).toContain(longText);
+
+    // 2. Second one-shot balances across pool slots 0 and 1
+    await manager.submitAsk({ prompt: "second-oneshot", wait: true });
+    expect(new Set(seenAuthUsers.slice(0, 2))).toEqual(new Set(["0", "1"]));
+
+    // 3. Quota limit on next slot triggers cooldown and routes BOTH following requests to healthy slot
+    const hitSlotIndex = seenAuthUsers.length;
+    await manager.submitAsk({ prompt: "quota-hit", wait: true }).catch(() => {});
+    const failedSlot = seenAuthUsers[hitSlotIndex];
+    await manager.submitAsk({ prompt: "after-quota-1", wait: true });
+    await manager.submitAsk({ prompt: "after-quota-2", wait: true });
+    expect(seenAuthUsers[seenAuthUsers.length - 2]).not.toBe(failedSlot);
+    expect(seenAuthUsers[seenAuthUsers.length - 1]).not.toBe(failedSlot);
+  } finally {
+    manager.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

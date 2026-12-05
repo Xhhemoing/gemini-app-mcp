@@ -224,9 +224,17 @@ describe("ExtensionBridgeServer security & lifecycle", () => {
     cleanups.push(() => bridge.stop());
 
     const ws = await connectAuthenticatedClient(bridge.port, token, extOrigin);
+    const pendingRpcErr = bridge.callRpc("stalled_rpc", {}, 5_000).catch((err: Error) => err);
     const closedCode = await new Promise<number>((resolve) => {
       ws.once("close", (code) => resolve(code));
     });
     expect(closedCode).toBe(4008);
+    const rpcErr = await pendingRpcErr;
+    expect(rpcErr).toBeInstanceOf(Error);
+    expect((rpcErr as Error).message).toMatch(/heartbeat|disconnected/i);
+    // Reconnect immediately after 4008 must succeed without 4009 lock
+    const ws2 = await connectAuthenticatedClient(bridge.port, token, extOrigin);
+    cleanups.push(async () => ws2.close());
+    expect(bridge.isClientConnected()).toBe(true);
   });
 });

@@ -83,8 +83,34 @@ export async function loadOrCreateBridgeToken(
     null,
     2,
   );
-  await fs.writeFile(bridgeConfigPath, payload, { encoding: "utf8", mode: 0o600 });
-  return { token, configPath: bridgeConfigPath, created: true };
+  const tmpPath = `${bridgeConfigPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+  try {
+    await fs.link(tmpPath, bridgeConfigPath);
+    return { token, configPath: bridgeConfigPath, created: true };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      try {
+        const existingRaw = await fs.readFile(bridgeConfigPath, "utf8");
+        const existing = JSON.parse(existingRaw) as { token?: string };
+        if (typeof existing.token === "string" && existing.token.trim().length >= 32) {
+          return { token: existing.token.trim(), configPath: bridgeConfigPath, created: false };
+        }
+      } catch {
+        // Corrupt existing file: atomically replace below
+      }
+      await fs.rename(tmpPath, bridgeConfigPath);
+      return { token, configPath: bridgeConfigPath, created: true };
+    }
+    if (code === "EPERM" || code === "EXDEV" || code === "ENOTSUP") {
+      await fs.rename(tmpPath, bridgeConfigPath);
+      return { token, configPath: bridgeConfigPath, created: true };
+    }
+    throw err;
+  } finally {
+    await fs.unlink(tmpPath).catch(() => {});
+  }
 }
 
 export class ExtensionBridgeServer {
@@ -252,26 +278,53 @@ export class ExtensionBridgeServer {
     let authenticated = false;
     let myGeneration = 0;
 
+    const rejectUnauth = (code: number, reason: string) => {
+      clearTimeout(authTimer);
+      this.unauthSockets.delete(ws);
+      try {
+        ws.close(code, reason);
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (ws.readyState !== WebSocket.CLOSED) {
+          try {
+            ws.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }, 1_000).unref?.();
+    };
+
     const authDeadline = this.config.authTimeoutMs ?? AUTH_TIMEOUT_MS;
     const authTimer = setTimeout(() => {
       if (!authenticated) {
-        ws.close(4001, "Authentication timeout");
+        rejectUnauth(4001, "Authentication timeout");
       }
     }, authDeadline);
 
-    ws.send(JSON.stringify({ type: "challenge", serverNonce }));
+    try {
+      ws.send(JSON.stringify({ type: "challenge", serverNonce }));
+    } catch {
+      rejectUnauth(4002, "Challenge send failed");
+      return;
+    }
 
     ws.on("message", (raw: RawData) => {
+      if (ws.readyState !== WebSocket.OPEN) {
+        return;
+      }
       let parsed: unknown;
       try {
         parsed = JSON.parse(raw.toString("utf8"));
       } catch {
-        ws.close(4002, "Malformed JSON");
+        rejectUnauth(4002, "Malformed JSON");
         return;
       }
 
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        ws.close(4002, "Message envelope must be a JSON object");
+        rejectUnauth(4002, "Message envelope must be a JSON object");
         return;
       }
       const msg = parsed as Record<string, unknown>;
@@ -283,8 +336,7 @@ export class ExtensionBridgeServer {
           msg.clientNonce.length < 16 ||
           typeof msg.proof !== "string"
         ) {
-          clearTimeout(authTimer);
-          ws.close(4003, "Invalid auth payload");
+          rejectUnauth(4003, "Invalid auth payload");
           return;
         }
 
@@ -293,17 +345,22 @@ export class ExtensionBridgeServer {
           `client-auth:${serverNonce}:${msg.clientNonce}`,
         );
         if (!timingSafeHexEqual(msg.proof, expectedClientProof)) {
-          clearTimeout(authTimer);
-          ws.close(4003, "Invalid auth proof");
+          rejectUnauth(4003, "Invalid auth proof");
           return;
         }
 
         clearTimeout(authTimer);
 
-        // Enforce single authenticated extension client; only evict if existing socket is already stale
-        if (this.activeSocket && this.activeSocket.readyState === WebSocket.OPEN) {
+        // Enforce single authenticated extension client; evict if existing socket is CLOSING or stale
+        if (
+          this.activeSocket &&
+          (this.activeSocket.readyState === WebSocket.OPEN ||
+            this.activeSocket.readyState === WebSocket.CLOSING)
+        ) {
           const hbTimeout = this.config.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
-          const staleExisting = this.lastPongAt > 0 && Date.now() - this.lastPongAt > hbTimeout;
+          const isClosing = this.activeSocket.readyState === WebSocket.CLOSING;
+          const staleExisting =
+            isClosing || (this.lastPongAt > 0 && Date.now() - this.lastPongAt > hbTimeout);
           if (!staleExisting) {
             ws.close(4009, "Another extension client is already connected");
             return;
@@ -313,11 +370,18 @@ export class ExtensionBridgeServer {
           this.activeSocket = null;
           this.activeExtensionVersion = null;
           this.rejectPendingRpcs(this.activeGeneration, "Replaced stale extension client connection.");
-          try {
-            staleSock.close(4008, "Replaced by reconnected extension client");
-          } catch {
-            // ignore
+          if (!isClosing) {
+            try {
+              staleSock.close(4008, "Replaced by reconnected extension client");
+            } catch {
+              // ignore
+            }
           }
+        }
+
+        if (ws.readyState !== WebSocket.OPEN) {
+          this.unauthSockets.delete(ws);
+          return;
         }
 
         this.unauthSockets.delete(ws);
@@ -333,7 +397,19 @@ export class ExtensionBridgeServer {
           this.secretToken,
           `server-auth:${serverNonce}:${msg.clientNonce}`,
         );
-        ws.send(JSON.stringify({ type: "auth_ok", proof: serverProof }));
+        try {
+          ws.send(JSON.stringify({ type: "auth_ok", proof: serverProof }));
+        } catch (err) {
+          this.logger.warn("Failed to send auth_ok on closing extension socket", {
+            generation: myGeneration,
+            error: String(err),
+          });
+          if (this.activeSocket === ws) {
+            this.activeSocket = null;
+            this.activeExtensionVersion = null;
+          }
+          return;
+        }
 
         this.startHeartbeat(ws, myGeneration);
         this.logger.info("Chrome extension authenticated", {
@@ -432,11 +508,23 @@ export class ExtensionBridgeServer {
       }
       if (Date.now() - this.lastPongAt > timeoutMs) {
         this.logger.warn("Extension heartbeat timed out; closing stale connection.");
-        ws.close(4008, "Heartbeat timeout");
+        this.stopHeartbeat();
+        this.activeSocket = null;
+        this.activeExtensionVersion = null;
+        this.rejectPendingRpcs(generation, "Chrome extension heartbeat timed out.");
+        try {
+          ws.close(4008, "Heartbeat timeout");
+        } catch {
+          // ignore
+        }
         return;
       }
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+        try {
+          ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
+        } catch {
+          // socket transitioned to closing/closed
+        }
       }
     }, intervalMs);
     this.heartbeatTimer.unref?.();

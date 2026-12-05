@@ -87,21 +87,25 @@ async function tryAcquireStartLock(lockPath: string): Promise<boolean> {
 }
 
 async function ensureDefaultDaemonListening(config: AppConfig): Promise<void> {
-  if (
-    config.extensionPort !== 17_321 ||
-    process.env.GEMINI_EXTENSION_PORT ||
-    process.env.GEMINI_NO_AUTO_SERVE === "1"
-  ) {
+  if (process.env.GEMINI_NO_AUTO_SERVE === "1") {
     return;
   }
   if (await probeLoopbackPort(config.extensionPort)) return;
 
-  const lockPath = path.join(path.dirname(config.bridgeConfigPath), "daemon-start.lock");
+  const lockSuffix = config.extensionPort === 17_321 ? "" : `-${config.extensionPort}`;
+  const lockPath = path.join(path.dirname(config.bridgeConfigPath), `daemon-start${lockSuffix}.lock`);
   const acquired = await tryAcquireStartLock(lockPath);
   try {
     if (acquired && !(await probeLoopbackPort(config.extensionPort))) {
       const entryPath = fileURLToPath(new URL("./index.js", import.meta.url));
-      const child = spawn(process.execPath, [entryPath, "--serve"], {
+      const serveArgs = [entryPath, "--serve", "--extension-port", String(config.extensionPort)];
+      if (config.authUser) {
+        serveArgs.push("--auth-user", config.authUser);
+      }
+      if (config.authUserPool && config.authUserPool.length > 0) {
+        serveArgs.push("--auth-user-pool", config.authUserPool.join(","));
+      }
+      const child = spawn(process.execPath, serveArgs, {
         detached: true,
         windowsHide: true,
         stdio: "ignore",
@@ -306,8 +310,6 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
           attempt < RETRY_DELAYS_MS.length &&
           !shuttingDown &&
           canRetryCode &&
-          config.extensionPort === 17_321 &&
-          !process.env.GEMINI_EXTENSION_PORT &&
           process.env.GEMINI_NO_AUTO_SERVE !== "1"
         ) {
           const waitMs = RETRY_DELAYS_MS[attempt];

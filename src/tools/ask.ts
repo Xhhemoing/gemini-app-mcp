@@ -41,7 +41,7 @@ const ASK_INPUT = {
     .string()
     .min(1)
     .optional()
-    .describe("Model tier: defaults to 'Neon' (fast/multimodal, never defaults to Hydrogen). Use 'Carbon' for deep coding/reasoning (default timeout 300s; prefer wait=false + saveToFile), or fire parallel 'Neon' + 'Carbon' asks for dual-perspective research."),
+    .describe("Model tier: defaults to 'Carbon' with high thinking (420s default timeout; avoid 'Hydrogen'). Use 'Neon' for fast/multimodal tasks (also high thinking by default), or fire parallel 'Carbon' + 'Neon' asks for dual-perspective research. Append '-medium' or '-low' only to lower thinking effort."),
   gemId: z
     .string()
     .min(1)
@@ -103,15 +103,15 @@ const ASK_INPUT = {
     .int()
     .min(200)
     .max(500_000)
-    .default(24_000)
-    .describe("Max inline Markdown chars."),
+    .optional()
+    .describe("Max inline Markdown chars (default 12000, or 2500 preview when saveToFile is set; full untruncated report is always written to saveToFile)."),
   timeoutMs: z
     .number()
     .int()
     .min(5_000)
     .max(900_000)
     .optional()
-    .describe("Exact timeout in ms (default 180s Neon; 300s Carbon; 600s deep_research)."),
+    .describe("Exact timeout in ms (default 420s Carbon; 180s Neon; 600s deep_research)."),
 };
 
 const POLL_INPUT = {

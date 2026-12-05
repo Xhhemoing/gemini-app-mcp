@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { AsyncMutex } from "../browser/session-manager.js";
+import { AsyncMutex } from "../core/primitives.js";
 import { resolveModelQueryCandidates } from "../dom/models.js";
 import { normalizeConversationTarget } from "../dom/sidebar.js";
 import { ExtensionBridgeServer } from "../extension/bridge.js";
@@ -590,16 +590,18 @@ export class ExtensionDriver implements GeminiDriver {
     if (feature !== "default" && !isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 6, 0)) {
       throw new Error("FAST_PATH_SKIP: Extension < 2.6.0 does not support zero-tab feature modes.");
     }
-    const isCarbon = typeof opts.model === "string" && /carbon|argon/i.test(opts.model);
+    const isCarbon =
+      (!opts.model && feature !== "create_image") ||
+      (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
     const timeoutMs =
-      opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 300_000 : 180_000);
+      opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 420_000 : 180_000);
     // Respect caller's exact timeoutMs (+ small bridge slack) instead of inflating to 360s.
     const hardTimeoutMs = timeoutMs + 15_000;
     const idleTimeoutMs =
       feature === "deep_research"
         ? Math.min(210_000, Math.max(120_000, timeoutMs + 10_000))
         : isCarbon
-          ? Math.min(190_000, Math.max(120_000, timeoutMs + 10_000))
+          ? Math.min(210_000, Math.max(120_000, timeoutMs + 10_000))
           : Math.min(135_000, Math.max(100_000, timeoutMs + 10_000));
     return this.bridge.callRpc<FastGenerateResult>(
       "fast_generate",

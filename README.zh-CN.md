@@ -3,7 +3,7 @@
 [![CI](https://github.com/Xhhemoing/gemini-app-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Xhhemoing/gemini-app-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
-[![Version](https://img.shields.io/badge/Version-2.10.0-6366f1.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-2.11.0-6366f1.svg)](package.json)
 [![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-4285F4.svg)](extension/manifest.json)
 
 [English](README.md) | 简体中文
@@ -19,8 +19,8 @@
 - **默认全程零标签页**：常规对话、文件/目录上传（≤64KB 文本/代码自动内联）、`create_image` 生图、`gemini_get_conversation` 读取对话、`gemini_list_notebooks`（`notebookIds` 挂载 NotebookLM）、`gemini_list_gems`（`gemId`）、`gemini_tasks`（云端定时任务）、`gemini_usage` 与 `gemini_status`（默认 `ensureOpen=false`）全部走 Chrome MV3 Service Worker 直连，不打开浏览器标签页。
 - **零残留历史清理**：一次性 `gemini_ask` 调用默认注入原生临时对话标记并配合持久化 `CleanupQueue` 兜底删除，即便思考中途取消或超时也不会污染你的 Gemini 侧边栏。需要保留多轮上下文时传 `keepInHistory: true` 或 `sessionKey` 即可。
 - **Deep Research 云端脱钩**：仅在确认 `"Start research"` 阶段短时使用后台标签页，确认后立刻关闭，后续 5–45 分钟零标签页轮询云端直至出稿。
-- **无锁并发与长任务韧性**：支持多模型并行请求（如 `Neon` 快速思考 + `Carbon` 深度分析双路交叉验证）、实时透出流式进度（`stage` / `textChars` / `thoughtChars`）、精确执行 `timeoutMs`、同步等待满 135s 自动软转异步防宿主 180s 超时，以及 `gemini_poll(jobIds=[...])` 单次批量轮询。
-- **轻量安装**：`playwright` 已设为可选依赖，使用零标签页扩展模式无需下载大型浏览器内核。
+- **无锁并发、默认 Carbon 高思考与长任务韧性**：默认路由至 `Carbon` 并开启高思考模式（默认 420s 超时，流式超时时自动保留已输出正文并标记 `partial: true`，永不默认降级到 `Hydrogen`）；支持 `Carbon` + `Neon` 零标签页双路并行调研、135s 同步软转异步、`saveToFile` 落盘全文时内联自动瘦身为 2,500 字预览、可选多账号槽位负载均衡（`GEMINI_AUTH_USER_POOL=0,1` 或在 `bridge.json` 配置 `authUserPool`）以及 `gemini_poll(jobIds=[...])` 批量轮询。
+- **真正零 Playwright 纯扩展运行**：扩展模式核心链路零顶层 `playwright` 导入，配合 `npm install --omit=optional` 即可轻量启动，无需下载浏览器内核。
 
 ```mermaid
 flowchart LR

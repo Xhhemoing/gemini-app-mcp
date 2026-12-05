@@ -184,6 +184,7 @@ export interface AppConfig {
   driver: DriverKind;
   appUrl: string;
   authUser?: string;
+  authUserPool?: string[];
   userDataDir: string;
   cdpUrl?: string;
   browserChannel: BrowserChannel;

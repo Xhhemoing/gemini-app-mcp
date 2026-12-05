@@ -1075,19 +1075,14 @@ async function fetchGeminiUsage(params = {}) {
 
 function resolveFastModelConfig(requestedModel) {
   const raw = String(requestedModel || "").trim().toLowerCase();
-  const wantsMedium = /-thinking-medium$|-medium$/i.test(raw);
-  const wantsThinking = !wantsMedium && (/-thinking(?:-high)?$|-high$|-xhigh$/i.test(raw));
-  const base = raw.replace(/-(?:thinking(?:-(?:high|medium|low))?|high|medium|low|xhigh)$/i, "");
+  const wantsLow = /-thinking-low$|-low$|-no-think$/i.test(raw);
+  const wantsMedium = !wantsLow && (/-thinking-medium$|-medium$/i.test(raw));
+  const base = raw.replace(/-(?:thinking(?:-(?:high|medium|low))?|high|medium|low|xhigh|no-think)$/i, "");
 
-  if (!base || base === "auto" || base === "gemini-auto") {
-    return {
-      hexId: FAST_MODEL_HEX.hydrogen,
-      mode: 6,
-      think: wantsThinking ? 2 : 1,
-      requestedLabel: requestedModel || "Auto",
-    };
-  }
   if (
+    !base ||
+    base === "auto" ||
+    base === "gemini-auto" ||
     base === "carbon" ||
     base === "gemini-4-carbon" ||
     base === "4-carbon" ||
@@ -1103,7 +1098,7 @@ function resolveFastModelConfig(requestedModel) {
     return {
       hexId: FAST_MODEL_HEX.carbon,
       mode: 8,
-      think: wantsMedium ? 4 : wantsThinking ? 2 : 1,
+      think: wantsLow ? 1 : wantsMedium ? 4 : 2,
       requestedLabel: requestedModel || "Carbon",
     };
   }
@@ -1121,7 +1116,7 @@ function resolveFastModelConfig(requestedModel) {
     return {
       hexId: FAST_MODEL_HEX.neon,
       mode: 3,
-      think: wantsThinking ? 2 : 1,
+      think: wantsLow ? 1 : 2,
       requestedLabel: requestedModel || "Neon",
     };
   }
@@ -1140,7 +1135,7 @@ function resolveFastModelConfig(requestedModel) {
     return {
       hexId: FAST_MODEL_HEX.hydrogen,
       mode: 1,
-      think: wantsThinking ? 2 : 1,
+      think: wantsLow ? 1 : 2,
       requestedLabel: requestedModel || "Hydrogen",
     };
   }
@@ -2252,8 +2247,8 @@ function resolveTaskModelId(modelInput) {
   const raw = modelInput.trim();
   if (/^[0-9a-f]{12,32}$/i.test(raw)) return raw;
   const lower = raw.toLowerCase();
-  if (lower.includes("carbon") || lower === "pro" || lower.includes("3.1 pro")) return FAST_MODEL_HEX.carbon;
-  if (lower.includes("neon") || lower.includes("thinking")) return FAST_MODEL_HEX.neon;
+  if (lower.includes("carbon") || lower.includes("argon")) return FAST_MODEL_HEX.carbon;
+  if (lower.includes("neon") || lower === "pro" || lower.includes("3.1 pro") || lower.includes("thinking")) return FAST_MODEL_HEX.neon;
   if (lower.includes("hydrogen") || lower === "fast") return FAST_MODEL_HEX.hydrogen;
   if (lower.includes("flash-lite") || lower.includes("flash lite")) return FAST_MODEL_HEX.flashLite;
   return undefined;
@@ -2922,15 +2917,14 @@ async function fastGenerate(params = {}, emitProgress = null) {
   const researchPlanAction = params.researchPlanAction === "pause" ? "pause" : "auto_confirm";
   const isConfirmingPlan = Boolean(params.confirmResearchPlan);
   const effectiveModel =
-    (feature === "deep_research" || feature === "canvas") &&
-    (!params.model || /^(?:auto|gemini-auto)$/i.test(String(params.model).trim()))
-      ? "Carbon"
-      : feature === "default" && !params.model
+    !params.model || /^(?:auto|gemini-auto)$/i.test(String(params.model).trim())
+      ? feature === "create_image"
         ? "Neon"
-        : params.model;
+        : "Carbon"
+      : params.model;
   const mc = resolveFastModelConfig(effectiveModel);
   const defaultTimeoutMs =
-    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 300_000 : 180_000;
+    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : 180_000;
   const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
   // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
   const hardTimeoutMs = timeoutMs;
@@ -3262,15 +3256,22 @@ async function fastGenerate(params = {}, emitProgress = null) {
             (err && (err.name === "AbortError" || /aborted/i.test(String(err.message || ""))))
           ) {
             const elapsed = Date.now() - startedAt;
-            if (abortReasonMsg.startsWith("FAST_TIMEOUT:")) {
-              throw new Error(`${abortReasonMsg} (elapsed ${elapsed}ms)`);
+            const timeoutMsg = abortReasonMsg.startsWith("FAST_TIMEOUT:")
+              ? `${abortReasonMsg} (elapsed ${elapsed}ms)`
+              : abortReasonMsg.startsWith("STREAM_IDLE_TIMEOUT:")
+                ? `FAST_TIMEOUT: ${abortReasonMsg} (elapsed ${elapsed}ms)`
+                : `FAST_TIMEOUT: StreamGenerate aborted after ${elapsed}ms (timeoutMs=${timeoutMs}ms${abortReasonMsg ? `, reason=${abortReasonMsg}` : ""}).`;
+            const partialParsed = streamState ? finalizeStreamParseState(streamState) : null;
+            if (partialParsed && partialParsed.text && partialParsed.text.trim().length > 0) {
+              const partialCid = normalizeConversationId(partialParsed.cid);
+              if (partialCid) activeCid = partialCid;
+              return {
+                ...partialParsed,
+                partial: true,
+                partialTimeoutReason: timeoutMsg,
+              };
             }
-            if (abortReasonMsg.startsWith("STREAM_IDLE_TIMEOUT:")) {
-              throw new Error(`FAST_TIMEOUT: ${abortReasonMsg} (elapsed ${elapsed}ms)`);
-            }
-            throw new Error(
-              `FAST_TIMEOUT: StreamGenerate aborted after ${elapsed}ms (timeoutMs=${timeoutMs}ms${abortReasonMsg ? `, reason=${abortReasonMsg}` : ""}).`,
-            );
+            throw new Error(timeoutMsg);
           }
           const errMsg = err instanceof Error ? err.message : String(err);
           const isTransientNetworkError =
@@ -3671,6 +3672,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
       responseId: parsed.rid,
       choiceId: parsed.rcid,
       temporaryActive: temporary,
+      ...(parsed.partial ? { partial: true, partialTimeoutReason: parsed.partialTimeoutReason } : {}),
       url: temporary || !cleanCid ? `${base}/app` : `${base}/app/${cleanCid}`,
     };
   } catch (err) {

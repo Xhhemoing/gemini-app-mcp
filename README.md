@@ -3,7 +3,7 @@
 [![CI](https://github.com/Xhhemoing/gemini-app-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Xhhemoing/gemini-app-mcp/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933.svg)](package.json)
-[![Version](https://img.shields.io/badge/Version-2.10.0-6366f1.svg)](package.json)
+[![Version](https://img.shields.io/badge/Version-2.11.0-6366f1.svg)](package.json)
 [![Chrome MV3](https://img.shields.io/badge/Chrome%20Extension-MV3-4285F4.svg)](extension/manifest.json)
 
 [简体中文](README.zh-CN.md) | English
@@ -19,8 +19,8 @@ A **zero-tab, minimal-permission MCP server** that bridges local AI coding agent
 - **Zero-Tab by Default**: Standard prompts, file/directory uploads (small text/code files `<=64KB` auto-inlined), `create_image`, `gemini_get_conversation`, `gemini_list_notebooks` (`notebookIds`), `gemini_list_gems` (`gemId`), `gemini_tasks` (Scheduled Actions), `gemini_usage`, and `gemini_status` all execute directly inside the Chrome MV3 Service Worker without opening a browser tab.
 - **Zero-Residue History Cleanup**: One-shot `gemini_ask` calls use Gemini's native temporary-chat flag and a durable local cleanup queue so automated queries never clutter your Gemini sidebar—even if cancelled mid-stream or timed out. Pass `keepInHistory: true` or a `sessionKey` whenever you want multi-turn persistence.
 - **Deep Research Cloud Detach**: Uses a brief background tab only to confirm `"Start research"`, then immediately closes the tab and polls Google's cloud zero-tab for up to 45 minutes.
-- **Lock-Free Parallelism & Resilience**: Run parallel requests across models (e.g., fast `Neon` / Thinking alongside deep `Carbon` / Pro), inspect real-time streaming progress (`stage`, `textChars`, `thoughtChars`), honor exact `timeoutMs` budgets, automatically hand off long sync calls (`wait=true`) to async at 135s to avoid MCP host timeouts, and batch-poll with `gemini_poll(jobIds=[...])`.
-- **Lightweight Install**: `playwright` is an optional dependency—extension mode works without downloading browser binaries.
+- **Lock-Free Parallelism, Carbon High-Thinking Default & Resilience**: Defaults to `Carbon` with high thinking enabled (420s timeout; preserves partial streamed text on timeout with `partial: true`; never defaults to `Hydrogen`). Supports parallel `Carbon` + `Neon` dual-perspective research, real-time progress (`stage`, `textChars`, `thoughtChars`), 135s sync-to-async handoff, compact 2,500-char inline preview when `saveToFile` writes the full report to disk, optional multi-account slot pooling (`GEMINI_AUTH_USER_POOL=0,1` or `authUserPool` in `bridge.json`), and batch polling with `gemini_poll(jobIds=[...])`.
+- **True Zero-Playwright Extension Mode**: `playwright` is optional and never imported at top level in extension mode—works cleanly with `npm install --omit=optional`.
 
 ```mermaid
 flowchart LR

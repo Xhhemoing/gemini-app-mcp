@@ -115,4 +115,12 @@ describe("config & URL validation", () => {
       ),
     ).toThrow(/origin/i);
   });
+
+  it("parses and deduplicates GEMINI_AUTH_USER_POOL and CLI --auth-user-pool", () => {
+    const fromEnv = loadConfig([], { GEMINI_AUTH_USER_POOL: "0, 1, 0" }, "win32");
+    expect(fromEnv.authUserPool).toEqual(["0", "1"]);
+    const fromCli = loadConfig(["--auth-user-pool", "1,0"], { GEMINI_AUTH_USER_POOL: "0" }, "win32");
+    expect(fromCli.authUserPool).toEqual(["1", "0"]);
+    expect(() => loadConfig([], { GEMINI_AUTH_USER_POOL: "0,abc" }, "win32")).toThrow(/GEMINI_AUTH_USER_POOL/i);
+  });
 });

@@ -248,13 +248,24 @@ document.getElementById("save-btn").addEventListener("click", async () => {
       const parsed = JSON.parse(rawToken);
       await applyParsedConfig(parsed);
     } else {
-      await chrome.runtime.sendMessage({
+      const port = Number.parseInt(String(portEl.value || "").trim(), 10);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+        throw new Error("Invalid port (expected integer 1024..65535).");
+      }
+      const authUser = String(authUserEl.value || "").trim();
+      if (authUser && !/^\d+$/.test(authUser)) {
+        throw new Error("Invalid Account Slot (expected a non-negative integer like 0 or 1).");
+      }
+      const res = await chrome.runtime.sendMessage({
         type: "popup_save_settings",
         enabled: enabledEl.checked,
-        port: portEl.value,
-        authUser: authUserEl.value,
+        port,
+        authUser,
         token: rawToken,
       });
+      if (!res?.ok) {
+        throw new Error(res?.error || t().saveFailedErr);
+      }
     }
     tokenEl.value = "";
     setTimeout(refresh, 400);

@@ -78,6 +78,8 @@ export interface FastGenerateResult {
   responseId?: string | null;
   choiceId?: string | null;
   temporaryActive: boolean;
+  partial?: boolean;
+  partialTimeoutReason?: string;
   url: string;
 }
 

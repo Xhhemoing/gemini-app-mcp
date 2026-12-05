@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini App MCP Bridge",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "description": "Connects your local MCP Agent to an isolated background Gemini App tab without interrupting your normal browsing.",
   "minimum_chrome_version": "116",
   "permissions": [

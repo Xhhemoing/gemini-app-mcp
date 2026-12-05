@@ -1,6 +1,6 @@
 {
   "name": "gemini-app-mcp",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "description": "Zero-tab MCP server for Gemini Web App via a minimal-permission Chrome MV3 extension bridge (with Playwright/CDP fallback).",
   "license": "MIT",
   "repository": {

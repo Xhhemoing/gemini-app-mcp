@@ -44,7 +44,7 @@ async function main() {
     Start-Sleep -Milliseconds 250
   `);
 
-  const bridge = new ExtensionBridgeServer({ port, bridgeConfigPath }, createLogger("error"));
+  const bridge = new ExtensionBridgeServer({ port, bridgeConfigPath }, createLogger(false));
   let reloaded = false;
   try {
     await bridge.start();

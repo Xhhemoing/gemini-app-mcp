@@ -1,6 +1,6 @@
 import type { Page } from "playwright";
 import { combinedSelector, SELECTORS } from "../browser/selectors.js";
-import { extractConversationIdFromUrl } from "../browser/session-manager.js";
+import { extractConversationIdFromUrl } from "../core/primitives.js";
 import type { ConnectionMode, SessionSnapshot, SessionStatus } from "../types.js";
 
 const VERIFICATION_URL_PATTERN =

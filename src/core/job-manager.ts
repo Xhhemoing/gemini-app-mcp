@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { AsyncMutex } from "../browser/session-manager.js";
+import { AsyncMutex } from "./primitives.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import {
   CleanupQueue,
@@ -154,6 +154,7 @@ export interface JobSnapshot {
     uiBanner?: string;
     stoppedEarly: boolean;
     timedOut: boolean;
+    partial?: boolean;
   };
   error?: string;
 }
@@ -228,6 +229,7 @@ interface InternalJobState {
   savedImages?: SavedImageArtifact[];
   failedImages?: FailedImageArtifact[];
   extracted?: ExtractedResponse;
+  partial?: boolean;
   uiBanner?: string;
   error?: string;
   session: SessionSnapshot;
@@ -253,6 +255,14 @@ const SYNC_WAIT_SOFT_CAP_MS = 135_000;
 const MAX_INLINE_TEXT_FILE_BYTES = 64 * 1024;
 const MAX_INLINE_TEXT_TOTAL_BYTES = 128 * 1024;
 const RECENT_JOB_WINDOW_MS = 10 * 60_000;
+const DEFAULT_INLINE_MAX_RESPONSE_CHARS = 12_000;
+const DEFAULT_SAVED_FILE_PREVIEW_CHARS = 2_500;
+const AUTH_SLOT_COOLDOWN_MS = 5 * 60_000;
+
+function resolveDefaultMaxResponseChars(opts: Pick<AskOptions, "maxResponseChars" | "saveToFile">): number {
+  if (typeof opts.maxResponseChars === "number") return opts.maxResponseChars;
+  return opts.saveToFile ? DEFAULT_SAVED_FILE_PREVIEW_CHARS : DEFAULT_INLINE_MAX_RESPONSE_CHARS;
+}
 
 const ASYNC_KICKOFF_PREAMBLE_RE =
   /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|正在分析并稍后|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once finished|putting your report together|ok,\s*starting now/i;
@@ -457,6 +467,44 @@ export class JobManager {
   private maintenanceTail: Promise<void> = Promise.resolve();
   private maintenanceError?: string;
   private disposed = false;
+
+  private readonly inFlightAuthSlotCounts = new Map<string, number>();
+  private readonly authSlotCooldownUntil = new Map<string, number>();
+  private authPoolCursor = 0;
+
+  private selectPooledAuthUser(opts: Pick<AskOptions, "authUser" | "sessionKey" | "conversationId">): string | undefined {
+    if (opts.authUser || opts.sessionKey || opts.conversationId) {
+      return opts.authUser;
+    }
+    const pool = this.driver.config?.authUserPool;
+    if (!pool || pool.length <= 1) {
+      return opts.authUser;
+    }
+    const now = Date.now();
+    const candidates = pool.filter((slot) => (this.authSlotCooldownUntil.get(slot) ?? 0) <= now);
+    const activePool = candidates.length > 0 ? candidates : pool;
+    let bestSlot = activePool[0];
+    let bestScore = Number.POSITIVE_INFINITY;
+    const len = activePool.length;
+    const startIdx = this.authPoolCursor % len;
+    for (let i = 0; i < len; i++) {
+      const slot = activePool[(startIdx + i) % len];
+      const inFlight = this.inFlightAuthSlotCounts.get(slot) ?? 0;
+      if (inFlight < bestScore) {
+        bestScore = inFlight;
+        bestSlot = slot;
+      }
+    }
+    this.authPoolCursor = (this.authPoolCursor + 1) % pool.length;
+    return bestSlot;
+  }
+
+  private markAuthSlotQuotaCooldown(slot: string | undefined): void {
+    if (!slot) return;
+    const pool = this.driver.config?.authUserPool;
+    if (!pool || pool.length <= 1) return;
+    this.authSlotCooldownUntil.set(slot, Date.now() + AUTH_SLOT_COOLDOWN_MS);
+  }
 
   constructor(
     private readonly driver: GeminiDriver,
@@ -1210,6 +1258,7 @@ export class JobManager {
         ...(job.uiBanner ? { uiBanner: job.uiBanner } : {}),
         stoppedEarly: job.status === "stopped",
         timedOut: job.status === "timed_out",
+        ...(job.partial ? { partial: true } : {}),
       };
     }
 
@@ -1383,6 +1432,9 @@ export class JobManager {
       ctx.disposable && typeof this.driver.deleteConversations === "function";
     const sessionRecord = ctx.existingSession;
 
+    const effectiveAuthUser =
+      opts.authUser ?? sessionRecord?.authUser ?? this.selectPooledAuthUser(opts);
+
     const job: InternalJobState = {
       jobId,
       status: "running",
@@ -1395,7 +1447,7 @@ export class JobManager {
       isolation: ctx.isolation,
       temporaryActive: temporary,
       sessionKey: opts.sessionKey,
-      authUser: opts.authUser ?? sessionRecord?.authUser,
+      authUser: effectiveAuthUser,
       prevUserCount: 0,
       prevResponseCount: 0,
       prevLastResponseHtmlLength: 0,
@@ -1411,7 +1463,7 @@ export class JobManager {
       overwriteSaveFile: Boolean(opts.overwriteSaveFile),
       downloadImagesDir: opts.downloadImagesDir,
       includeImagesInline: Boolean(opts.includeImagesInline),
-      maxResponseChars: opts.maxResponseChars ?? 24_000,
+      maxResponseChars: resolveDefaultMaxResponseChars(opts),
       session: {
         status: "generating",
         url: sessionRecord?.url ?? this.driver.config.appUrl,
@@ -1481,6 +1533,13 @@ export class JobManager {
     > => {
       this.jobs.set(jobId, job);
       this.activeFastJobIds.add(jobId);
+      const trackedAuthSlot = effectiveAuthUser;
+      if (trackedAuthSlot) {
+        this.inFlightAuthSlotCounts.set(
+          trackedAuthSlot,
+          (this.inFlightAuthSlotCounts.get(trackedAuthSlot) ?? 0) + 1,
+        );
+      }
       let followUpNow = false;
       let isNewSessionTurn1 = Boolean(opts.sessionKey && !sessionRecord);
       let watchdogFired = false;
@@ -1527,6 +1586,10 @@ export class JobManager {
         }
         const freshSession = opts.sessionKey ? await this.sessionStore.get(opts.sessionKey) : sessionRecord;
         const activeSession = freshSession ?? sessionRecord;
+        const resolvedAuthUser = opts.authUser ?? activeSession?.authUser ?? effectiveAuthUser;
+        if (resolvedAuthUser !== undefined) {
+          job.authUser = resolvedAuthUser;
+        }
         isNewSessionTurn1 = Boolean(opts.sessionKey && !activeSession);
         followUpNow = Boolean(
           !temporary && activeSession?.conversationId && activeSession?.rpcCursor,
@@ -1554,7 +1617,7 @@ export class JobManager {
                 choiceId: activeSession.rpcCursor.rcid,
               }
             : {}),
-          authUser: opts.authUser ?? activeSession?.authUser,
+          authUser: resolvedAuthUser,
           timeoutMs: Math.max(5_000, ctx.deadline - Date.now()),
           onProgress: handleProgress,
         });
@@ -1661,6 +1724,7 @@ export class JobManager {
         }
 
         if (
+          !res.partial &&
           (opts.downloadImagesDir || opts.includeImagesInline || feature === "create_image") &&
           extractedImages.length === 0 &&
           opts.wait !== false
@@ -1711,7 +1775,7 @@ export class JobManager {
           });
         }
         const suspiciousShort =
-          ctx.preparedFiles.length > 0 && isLikelyAsyncKickoffPreamble(markdown);
+          !res.partial && ctx.preparedFiles.length > 0 && isLikelyAsyncKickoffPreamble(markdown);
         if (suspiciousShort) {
           job.suspiciousShortReply = true;
           job.uiBanner =
@@ -1735,6 +1799,19 @@ export class JobManager {
           } else if (job.remoteConversationId) {
             await this.finalizeJobCleanup(job);
           }
+        }
+        if (res.partial) {
+          job.partial = true;
+          job.status = "timed_out";
+          job.error = res.partialTimeoutReason || "FAST_TIMEOUT: Partial response preserved after timeout.";
+          job.uiBanner =
+            "Generation timed out after streaming partial content; partial text was preserved" +
+            (job.savedFile ? ` and saved to ${job.savedFile.path}.` : ".");
+          job.updatedAt = Date.now();
+          return {
+            handled: true,
+            result: { ok: true, job: this.formatSnapshot(job), session: job.session },
+          };
         }
         job.status = "completed";
         job.updatedAt = Date.now();
@@ -1806,6 +1883,7 @@ export class JobManager {
           return { handled: true, result: { ok: false, session: job.session } };
         }
         if (msg.includes("QUOTA_LIMITED:")) {
+          this.markAuthSlotQuotaCooldown(job.authUser ?? trackedAuthSlot);
           job.status = "quota_limited";
           job.error = msg;
           job.updatedAt = Date.now();
@@ -1861,6 +1939,11 @@ export class JobManager {
         if (job.deadlineTimer) {
           clearTimeout(job.deadlineTimer);
           job.deadlineTimer = undefined;
+        }
+        if (trackedAuthSlot) {
+          const next = (this.inFlightAuthSlotCounts.get(trackedAuthSlot) ?? 1) - 1;
+          if (next <= 0) this.inFlightAuthSlotCounts.delete(trackedAuthSlot);
+          else this.inFlightAuthSlotCounts.set(trackedAuthSlot, next);
         }
         this.activeFastJobIds.delete(jobId);
         this.pruneTerminalJobs();
@@ -1955,9 +2038,11 @@ export class JobManager {
       ? "session"
       : (opts.isolation ??
           (opts.sessionKey || opts.conversationId || keepInHistory ? "session" : "temporary"));
-    const isCarbonModel = typeof opts.model === "string" && /carbon|argon/i.test(opts.model);
+    const isCarbonModel =
+      (!opts.model && feature !== "create_image") ||
+      (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
     const defaultTimeout =
-      feature === "deep_research" ? 600_000 : isCarbonModel ? 300_000 : 180_000;
+      feature === "deep_research" ? 600_000 : isCarbonModel ? 420_000 : 180_000;
     const totalTimeoutMs = opts.timeoutMs ?? defaultTimeout;
     const deadline = Date.now() + totalTimeoutMs;
 
@@ -2135,7 +2220,7 @@ export class JobManager {
       overwriteSaveFile: Boolean(opts.overwriteSaveFile),
       downloadImagesDir: opts.downloadImagesDir,
       includeImagesInline: Boolean(opts.includeImagesInline),
-      maxResponseChars: opts.maxResponseChars ?? 24_000,
+      maxResponseChars: resolveDefaultMaxResponseChars(opts),
       session: {
         status: "disconnected",
         url: "",

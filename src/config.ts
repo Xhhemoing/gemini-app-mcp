@@ -84,6 +84,51 @@ function parseAuthUser(value: string | undefined): string | undefined {
   return clean;
 }
 
+function parseAuthUserPool(value: string | string[] | undefined): string[] | undefined {
+  if (Array.isArray(value)) {
+    const unique: string[] = [];
+    for (const item of value) {
+      const part = String(item ?? "").trim();
+      if (!part) continue;
+      if (!/^\d+$/.test(part)) {
+        throw new Error(
+          `Invalid GEMINI_AUTH_USER_POOL "${value.join(",")}". Expected comma-separated non-negative integers like "0,1".`,
+        );
+      }
+      if (!unique.includes(part)) unique.push(part);
+    }
+    return unique.length > 0 ? unique : undefined;
+  }
+  const clean = value?.trim();
+  if (!clean) return undefined;
+  const parts = clean
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return undefined;
+  const unique: string[] = [];
+  for (const part of parts) {
+    if (!/^\d+$/.test(part)) {
+      throw new Error(
+        `Invalid GEMINI_AUTH_USER_POOL "${value}". Expected comma-separated non-negative integers like "0,1".`,
+      );
+    }
+    if (!unique.includes(part)) unique.push(part);
+  }
+  return unique.length > 0 ? unique : undefined;
+}
+
+function readBridgeAuthUserPool(bridgeConfigPath: string): string[] | undefined {
+  try {
+    const raw = fs.readFileSync(bridgeConfigPath, "utf8");
+    const parsed = JSON.parse(raw) as { authUserPool?: string | string[] };
+    if (parsed?.authUserPool === undefined) return undefined;
+    return parseAuthUserPool(parsed.authUserPool);
+  } catch {
+    return undefined;
+  }
+}
+
 export function validateAppUrl(rawUrl: string, allowLocalUrl: boolean): string {
   let parsed: URL;
   try {
@@ -220,6 +265,7 @@ export function loadConfig(
       driver: { type: "string" },
       "app-url": { type: "string" },
       "auth-user": { type: "string" },
+      "auth-user-pool": { type: "string" },
       "user-data-dir": { type: "string" },
       "cdp-url": { type: "string" },
       "browser-channel": { type: "string" },
@@ -250,6 +296,12 @@ export function loadConfig(
     typeof values["auth-user"] === "string" && values["auth-user"].length > 0
       ? values["auth-user"]
       : env.GEMINI_AUTH_USER,
+  );
+
+  const authUserPool = parseAuthUserPool(
+    typeof values["auth-user-pool"] === "string" && values["auth-user-pool"].length > 0
+      ? values["auth-user-pool"]
+      : env.GEMINI_AUTH_USER_POOL,
   );
 
   const defaultUrlWithAuth = authUser
@@ -310,6 +362,8 @@ export function loadConfig(
     ? path.resolve(env.GEMINI_BRIDGE_CONFIG_PATH.trim())
     : path.join(appDataDir, "bridge.json");
 
+  const resolvedAuthUserPool = authUserPool ?? readBridgeAuthUserPool(bridgeConfigPath);
+
   const sessionsPath = env.GEMINI_SESSIONS_PATH?.trim()
     ? path.resolve(env.GEMINI_SESSIONS_PATH.trim())
     : path.join(appDataDir, "sessions.json");
@@ -342,6 +396,7 @@ export function loadConfig(
     driver,
     appUrl,
     authUser,
+    ...(resolvedAuthUserPool ? { authUserPool: resolvedAuthUserPool } : {}),
     userDataDir,
     cdpUrl,
     browserChannel,

@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
+import { once } from "node:events";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { ExtensionBridgeServer } from "../src/extension/bridge.js";
@@ -201,6 +204,58 @@ describe("ExtensionBridgeServer security & lifecycle", () => {
     client1.close();
     await expect(inflight).rejects.toThrow(/disconnected/i);
     expect(bridge.isClientConnected()).toBe(false);
+  });
+
+  it("releases the port with an idle HTTP connection and an open SSE response", async () => {
+    const token = crypto.randomBytes(32).toString("hex");
+    const bridge = new ExtensionBridgeServer(
+      { port: 0, token, bridgeConfigPath: "unused" },
+      createLogger(false),
+    );
+    await bridge.start((_req, res) => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.flushHeaders();
+    });
+    cleanups.push(() => bridge.stop());
+    const port = bridge.port;
+    const endpoint = `http://127.0.0.1:${port}/mcp`;
+    const agent = new http.Agent({ keepAlive: true });
+    cleanups.push(async () => agent.destroy());
+    const headers = { Authorization: `Bearer ${token}` };
+
+    const idleRequest = http.get(endpoint, { agent, headers });
+    const [idle] = await once(idleRequest, "response") as [http.IncomingMessage];
+    const idleClosed = once(idle.socket, "close");
+    const idleReady = once(agent, "free");
+    idle.resume();
+    await idleReady;
+
+    const streamRequest = http.request(endpoint, { method: "POST", headers });
+    streamRequest.end();
+    const [stream] = await once(streamRequest, "response") as [http.IncomingMessage];
+    stream.on("error", () => {});
+    const streamClosed = new Promise<void>((resolve) => stream.once("close", resolve));
+    cleanups.push(async () => { stream.destroy(); });
+
+    const stopped = bridge.stop();
+    try {
+      await expect(Promise.race([
+        Promise.all([stopped, idleClosed, streamClosed]).then(() => "closed"),
+        setTimeout(2_500, "timed out", { ref: false }),
+      ])).resolves.toBe("closed");
+      expect(stream.aborted).toBe(true);
+    } finally {
+      stream.destroy();
+      await stopped;
+    }
+
+    const replacement = http.createServer();
+    replacement.listen(port, "127.0.0.1");
+    try {
+      await once(replacement, "listening");
+    } finally {
+      replacement.close();
+    }
   });
 
   it("closes silent client on heartbeat timeout (4008)", async () => {

@@ -42,6 +42,7 @@ export function registerHistoryTools(
   server: McpServer,
   driver: GeminiDriver,
   jobManager: JobManager,
+  includeLegacyDom: boolean,
 ): void {
   server.registerTool(
     "gemini_get_conversation",
@@ -187,6 +188,7 @@ export function registerHistoryTools(
     },
   );
 
+  if (!includeLegacyDom) return;
   server.registerTool(
     "gemini_list_conversations",
     {

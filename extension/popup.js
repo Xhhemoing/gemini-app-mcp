@@ -5,6 +5,8 @@ const I18N = {
     connected: "Connected",
     actionRequired: "Action Required",
     disconnected: "Disconnected",
+    standby: "Standby",
+    standbyMsg: "Paired. Waiting for the local MCP daemon.",
     importBtn: "Import bridge.json",
     autoLoadBtn: "Load Local Config",
     enableBridge: "Enable Local Bridge",
@@ -40,6 +42,8 @@ const I18N = {
     connected: "已连接",
     actionRequired: "需人工处理",
     disconnected: "未连接",
+    standby: "待命",
+    standbyMsg: "已配对，正在等待本地 MCP 守护进程启动。",
     importBtn: "一键导入 bridge.json",
     autoLoadBtn: "读取本地配置",
     enableBridge: "启用本地桥接",
@@ -214,19 +218,22 @@ async function refresh() {
   }
 
   statusPill.className = "pill";
-  if (state.connected) {
-    statusPill.textContent = dict.connected;
-    statusPill.classList.add("ok");
-    feedbackEl.textContent = dict.readyMsg;
+  if (!state.settings.hasToken || state.status === "auth_failed") {
+    statusPill.textContent = dict.disconnected;
+    statusPill.classList.add("err");
   } else if (state.status === "gate_warning" || state.status === "login_warning") {
     statusPill.textContent = dict.actionRequired;
     statusPill.classList.add("warn");
+  } else if (state.connected) {
+    statusPill.textContent = dict.connected;
+    statusPill.classList.add("ok");
+    feedbackEl.textContent = dict.readyMsg;
   } else {
-    statusPill.textContent = dict.disconnected;
-    statusPill.classList.add("err");
+    statusPill.textContent = dict.standby;
+    feedbackEl.textContent = state.settings.enabled ? dict.standbyMsg : (state.error || "");
   }
 
-  if (state.error && !state.connected) {
+  if (state.error && (!state.settings.hasToken || state.status === "auth_failed")) {
     feedbackEl.textContent = state.error;
   }
 

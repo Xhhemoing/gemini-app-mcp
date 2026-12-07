@@ -45,11 +45,12 @@ export function createGeminiMcpServer(
     },
   );
 
+  const includeLegacyDom = driver.config.driver === "playwright" || driver.config.legacyDomTools === true;
   registerAskTools(server, driver, jobManager, sessionStore);
-  registerStatusTools(server, driver, jobManager);
-  registerChatTools(server, driver, jobManager);
-  registerHistoryTools(server, driver, jobManager);
-  registerModelTools(server, driver, jobManager);
+  registerStatusTools(server, driver, jobManager, includeLegacyDom);
+  if (includeLegacyDom) registerChatTools(server, driver, jobManager);
+  registerHistoryTools(server, driver, jobManager, includeLegacyDom);
+  registerModelTools(server, driver, jobManager, includeLegacyDom);
   registerNotebookAndTaskTools(server, driver);
 
   return { server, jobManager, sessionStore };

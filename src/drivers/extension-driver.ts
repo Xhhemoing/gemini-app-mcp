@@ -297,11 +297,16 @@ export class ExtensionDriver implements GeminiDriver {
     });
   }
 
-  async listModels(): Promise<{
+  async listModels(opts?: {
+    authUser?: string;
+    forceRefresh?: boolean;
+    fastOnly?: boolean;
+  }): Promise<{
     currentModel: string | null;
     models: ModelOption[];
     gateSnapshot?: SessionSnapshot;
   }> {
+    const targetAuthUser = opts?.authUser ?? this.config.authUser;
     if (
       this.config.appUrl.startsWith("https://gemini.google.com") &&
       isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 4, 0)
@@ -310,7 +315,14 @@ export class ExtensionDriver implements GeminiDriver {
         const fastRes = await this.bridge.callRpc<{
           currentModel?: string | null;
           models?: ModelOption[];
-        }>("fast_list_models", { authUser: this.config.authUser }, 16_000);
+        }>(
+          "fast_list_models",
+          {
+            authUser: targetAuthUser,
+            ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
+          },
+          16_000,
+        );
         if (Array.isArray(fastRes?.models) && fastRes.models.length > 0) {
           return {
             currentModel: fastRes.currentModel ?? null,
@@ -325,7 +337,7 @@ export class ExtensionDriver implements GeminiDriver {
             models: [],
             gateSnapshot: {
               status: "needs_login",
-              url: this.config.appUrl,
+              url: withAuthUserUrl(this.config.appUrl, targetAuthUser),
               conversationId: null,
               title: null,
               currentModel: null,
@@ -334,8 +346,14 @@ export class ExtensionDriver implements GeminiDriver {
             },
           };
         }
+        if (opts?.fastOnly) {
+          return { currentModel: null, models: [] };
+        }
         // Fall back to DOM model switcher
       }
+    }
+    if (opts?.fastOnly) {
+      return { currentModel: null, models: [] };
     }
     return this.withDomLock(async () => {
       const res = await this.callSlotRpc<{

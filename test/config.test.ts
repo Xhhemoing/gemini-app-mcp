@@ -13,6 +13,7 @@ import { normalizeConversationTarget } from "../src/dom/sidebar.js";
 describe("config & URL validation", () => {
   it("loads sane defaults when env and argv are empty", () => {
     const cfg = loadConfig([], { LOCALAPPDATA: "C:\\Users\\Test\\AppData\\Local" }, "win32");
+    expect(cfg.driver).toBe("extension");
     expect(cfg.appUrl).toBe("https://gemini.google.com/app");
     expect(cfg.browserChannel).toBe("chrome");
     expect(cfg.headless).toBe(false);
@@ -38,8 +39,16 @@ describe("config & URL validation", () => {
       "win32",
     );
     expect(cfg.browserChannel).toBe("msedge");
+    expect(cfg.driver).toBe("playwright");
     expect(cfg.headless).toBe(true);
     expect(cfg.cdpUrl).toBe("http://127.0.0.1:9222");
+  });
+
+  it("selects Playwright for CDP or explicit driver selection", () => {
+    const cdpEnv = { GEMINI_CDP_URL: "http://127.0.0.1:9222" };
+    expect(loadConfig([], cdpEnv).driver).toBe("playwright");
+    expect(loadConfig([], { GEMINI_DRIVER: "playwright" }).driver).toBe("playwright");
+    expect(loadConfig(["--driver", "extension"], cdpEnv).driver).toBe("extension");
   });
 
   it("rejects non-gemini app URLs unless allowLocalUrl is true for localhost", () => {

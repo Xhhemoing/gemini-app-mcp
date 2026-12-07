@@ -182,6 +182,7 @@ export interface StreamProbe {
 
 export interface AppConfig {
   driver: DriverKind;
+  legacyDomTools?: boolean;
   appUrl: string;
   authUser?: string;
   authUserPool?: string[];

@@ -38,28 +38,21 @@ async function main() {
   const bridgePath = path.join(appDataDir, "bridge.json");
   const { token, configPath, created } = await loadOrCreateBridgeToken(bridgePath, undefined, port);
 
-  // Sync non-default port / authUser / authUserPool back to bridge.json without rotating token
-  if (!created && (port !== 17321 || authUser || authUserPool.length > 0)) {
-    try {
-      const existing = JSON.parse(await fs.readFile(bridgePath, "utf8"));
-      existing.port = port;
-      if (authUser) existing.authUser = authUser;
-      if (authUserPool.length > 0) existing.authUserPool = authUserPool;
-      await fs.writeFile(bridgePath, JSON.stringify(existing, null, 2) + "\n", {
-        encoding: "utf8",
-        mode: 0o600,
-      });
-    } catch {
-      // ignore non-fatal bridge.json sync errors
-    }
-  }
+  const bridgeConfig = JSON.parse(await fs.readFile(bridgePath, "utf8"));
+  bridgeConfig.port = port;
+  bridgeConfig.authUser = authUser || (bridgeConfig.authUser ?? "");
+  bridgeConfig.authUserPool = authUserPool.length > 0 ? authUserPool : (bridgeConfig.authUserPool ?? []);
+  await fs.writeFile(bridgePath, JSON.stringify(bridgeConfig, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o600,
+  });
 
   const localConfigPath = path.join(rootDir, "extension", "local-config.json");
   const localConfig = {
     enabled: true,
     port,
     token,
-    authUser,
+    authUser: bridgeConfig.authUser,
   };
   await fs.writeFile(localConfigPath, JSON.stringify(localConfig, null, 2) + "\n", {
     encoding: "utf8",
@@ -69,10 +62,11 @@ async function main() {
   const entryPath = path.join(rootDir, "dist", "index.js").replace(/\\/g, "/");
   const extensionDir = path.join(rootDir, "extension");
   const mcpEnv = {
-    GEMINI_DRIVER: "extension",
     ...(port !== 17321 ? { GEMINI_EXTENSION_PORT: String(port) } : {}),
-    ...(authUser ? { GEMINI_AUTH_USER: authUser } : {}),
-    ...(authUserPool.length > 0 ? { GEMINI_AUTH_USER_POOL: authUserPool.join(",") } : {}),
+    ...(bridgeConfig.authUser ? { GEMINI_AUTH_USER: bridgeConfig.authUser } : {}),
+    ...(bridgeConfig.authUserPool.length > 0
+      ? { GEMINI_AUTH_USER_POOL: String(bridgeConfig.authUserPool) }
+      : {}),
   };
 
   console.log("=== gemini-app-mcp Setup Complete ===");
@@ -91,7 +85,7 @@ async function main() {
           "gemini-app": {
             command: "node",
             args: [entryPath, "--connect"],
-            env: mcpEnv,
+            ...(Object.keys(mcpEnv).length > 0 ? { env: mcpEnv } : {}),
           },
         },
       },

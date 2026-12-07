@@ -327,6 +327,7 @@ describe("v2 Extension Driver + real extension/content.js E2E over stdio MCP", (
       env: {
         ...process.env,
         GEMINI_DRIVER: "extension",
+        GEMINI_LEGACY_DOM_TOOLS: "1",
         GEMINI_APP_URL: fixtureUrl,
         GEMINI_ALLOW_LOCAL_URL: "true",
         GEMINI_EXTENSION_PORT: String(bridgePort),

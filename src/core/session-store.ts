@@ -136,14 +136,14 @@ export class SessionStore {
             : params.origin ?? "legacy";
       const title = params.title ?? existing?.title ?? null;
       const lastModel = params.lastModel ?? existing?.lastModel ?? null;
-      const authUser = params.authUser || existing?.authUser;
+      const authUser = params.authUser || (sameConversation ? existing?.authUser : undefined);
       const nextCursor =
         params.rpcCursor === null
           ? undefined
           : params.rpcCursor !== undefined
             ? params.rpcCursor
-            : existing?.conversationId === params.conversationId
-              ? existing.rpcCursor
+            : sameConversation
+              ? existing?.rpcCursor
               : undefined;
       const cursorSame =
         existing?.rpcCursor?.rid === nextCursor?.rid &&

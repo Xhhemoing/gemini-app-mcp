@@ -160,6 +160,53 @@ describe("artifacts & session store safety", () => {
     expect(cut.text).toContain("\n```\n\n...[truncated");
   });
 
+  it("drops inherited account and cursor when a session key switches conversations", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-sess-test-"));
+    dirs.push(root);
+    const store = new SessionStore(path.join(root, "sessions.json"));
+    const session = {
+      sessionKey: "rotating-account",
+      conversationId: "oldchat",
+      url: "https://gemini.google.com/u/1/app/oldchat",
+      title: null,
+      lastModel: null,
+      lastFeature: "default" as const,
+    };
+    await store.upsert({
+      ...session,
+      authUser: "1",
+      rpcCursor: { rid: "r_1", rcid: "rc_1", updatedAt: new Date().toISOString() },
+    });
+    const switched = await store.upsert({
+      ...session,
+      conversationId: "newchat",
+      url: "https://gemini.google.com/app/newchat",
+    });
+    expect(switched.authUser).toBeUndefined();
+    expect(switched.rpcCursor).toBeUndefined();
+  });
+
+  it("preserves the account and cursor across canonical ID spellings", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-sess-test-"));
+    dirs.push(root);
+    const store = new SessionStore(path.join(root, "sessions.json"));
+    const session = {
+      sessionKey: "continuing-chat",
+      conversationId: "c_samechat",
+      url: "https://gemini.google.com/u/1/app/samechat",
+      title: null,
+      lastModel: null,
+      lastFeature: "default" as const,
+    };
+    const rpcCursor = { rid: "r_1", rcid: "rc_1", updatedAt: new Date().toISOString() };
+    await store.upsert({ ...session, authUser: "1", rpcCursor });
+    const continued = await store.upsert({ ...session, conversationId: "samechat" });
+    expect(continued.authUser).toBe("1");
+    expect(continued.rpcCursor).toEqual(rpcCursor);
+    const cleared = await store.upsert({ ...session, rpcCursor: null });
+    expect(cleared.rpcCursor).toBeUndefined();
+  });
+
   it("auto-packs directory paths into a safe text bundle while filtering secrets and noise dirs", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-pack-test-"));
     dirs.push(root);

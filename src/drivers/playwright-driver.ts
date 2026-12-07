@@ -259,13 +259,21 @@ export class PlaywrightDriver implements GeminiDriver {
     });
   }
 
-  async listModels(): Promise<{
+  async listModels(opts?: {
+    authUser?: string;
+    forceRefresh?: boolean;
+    fastOnly?: boolean;
+  }): Promise<{
     currentModel: string | null;
     models: ModelOption[];
     gateSnapshot?: SessionSnapshot;
   }> {
+    if (opts?.fastOnly) {
+      return { currentModel: null, models: [] };
+    }
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
+      await this.ensureAuthSlot(page, opts?.authUser);
       const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
       const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
       if (gate) return { currentModel: null, models: [], gateSnapshot: gate };

@@ -4,7 +4,9 @@ import type { JobManager } from "../core/job-manager.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import { errorToolResult, okToolResult } from "./helpers.js";
 
-const LIST_MODELS_INPUT = {};
+const LIST_MODELS_INPUT = {
+  authUser: z.string().regex(/^\d+$/).optional().describe("Optional Google account slot."),
+};
 
 const SELECT_MODEL_INPUT = {
   model: z.string().min(1).describe("Model label/substring ('Carbon', 'Neon', 'Hydrogen', 'Auto')."),
@@ -15,7 +17,7 @@ const LIST_GEMS_INPUT = {
   authUser: z.string().regex(/^\d+$/).optional().describe("Optional Google account slot."),
 };
 
-export function registerModelTools(
+function registerLegacyModelTools(
   server: McpServer,
   driver: GeminiDriver,
   jobManager: JobManager,
@@ -33,10 +35,10 @@ export function registerModelTools(
       },
       inputSchema: LIST_MODELS_INPUT,
     },
-    async () => {
+    async ({ authUser }) => {
       try {
         const lease = await jobManager.withExclusiveLease("list_models", async () => {
-          const res = await driver.listModels();
+          const res = await driver.listModels(authUser ? { authUser } : undefined);
           if (res.gateSnapshot) {
             return okToolResult({
               ok: false,
@@ -117,7 +119,15 @@ export function registerModelTools(
       }
     },
   );
+}
 
+export function registerModelTools(
+  server: McpServer,
+  driver: GeminiDriver,
+  jobManager: JobManager,
+  includeLegacyDom: boolean,
+): void {
+  if (includeLegacyDom) registerLegacyModelTools(server, driver, jobManager);
   server.registerTool(
     "gemini_list_gems",
     {

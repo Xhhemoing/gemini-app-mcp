@@ -15,18 +15,18 @@ const ASK_INPUT = {
   isolation: z
     .enum(["temporary", "session"])
     .optional()
-    .describe("Omit for auto-optimal ('temporary' for one-shot; 'session' for sessionKey/deep_research/canvas)."),
+    .describe("Optional legacy override. By default, sessionKey, conversationId, keepInHistory, Deep Research, and Canvas use session mode. Other asks use temporary mode when supported."),
   sessionKey: z
     .string()
     .min(1)
     .max(80)
     .optional()
-    .describe("Named isolated multi-turn session key (zero-tab reuse)."),
+    .describe("Reuse an isolated multi-turn session by name. Automatically selects session mode."),
   conversationId: z
     .string()
     .min(1)
     .optional()
-    .describe("Explicit conversation ID or URL (cannot combine with temporary)."),
+    .describe("Continue an existing conversation by ID or URL. Automatically selects session mode."),
   newChat: z
     .boolean()
     .default(false)
@@ -35,7 +35,7 @@ const ASK_INPUT = {
     .boolean()
     .default(false)
     .describe(
-      "Keep this one-shot conversation in Gemini Web history instead of auto-deleting it after completion (cannot combine with isolation='temporary').",
+      "Keep this one-shot conversation in Gemini Web history after completion. Automatically selects session mode.",
     ),
   model: z
     .string()

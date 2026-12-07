@@ -39,8 +39,8 @@ function parseBool(value: string | boolean | undefined, defaultValue: boolean): 
   throw new Error(`Invalid boolean value: "${value}"`);
 }
 
-function parseDriver(value: string | undefined): DriverKind {
-  const raw = (value ?? "playwright").trim().toLowerCase();
+function parseDriver(value: string): DriverKind {
+  const raw = value.trim().toLowerCase();
   if (raw === "playwright" || raw === "extension") {
     return raw;
   }
@@ -116,6 +116,17 @@ function parseAuthUserPool(value: string | string[] | undefined): string[] | und
     if (!unique.includes(part)) unique.push(part);
   }
   return unique.length > 0 ? unique : undefined;
+}
+
+function readBridgeAuthUser(bridgeConfigPath: string): string | undefined {
+  try {
+    const raw = fs.readFileSync(bridgeConfigPath, "utf8");
+    const parsed = JSON.parse(raw) as { authUser?: string };
+    if (typeof parsed?.authUser !== "string") return undefined;
+    return parseAuthUser(parsed.authUser);
+  } catch {
+    return undefined;
+  }
 }
 
 function readBridgeAuthUserPool(bridgeConfigPath: string): string[] | undefined {
@@ -245,7 +256,7 @@ export function validateUserDataDir(
     if (candidate === normRoot || candidate.startsWith(normRoot + pathLib.sep)) {
       throw new Error(
         `Refusing to use default browser profile directory "${resolved}" as GEMINI_USER_DATA_DIR. ` +
-          `Use a dedicated profile directory (or attach via GEMINI_DRIVER=extension / GEMINI_CDP_URL).`,
+          `Use a dedicated profile directory, the extension, or GEMINI_CDP_URL.`,
       );
     }
   }
@@ -279,12 +290,6 @@ export function loadConfig(
     },
   });
 
-  const driver = parseDriver(
-    typeof values.driver === "string" && values.driver.length > 0
-      ? values.driver
-      : env.GEMINI_DRIVER,
-  );
-
   const allowLocalUrl = parseBool(
     typeof values["allow-local-url"] === "boolean"
       ? values["allow-local-url"]
@@ -304,19 +309,20 @@ export function loadConfig(
       : env.GEMINI_AUTH_USER_POOL,
   );
 
-  const defaultUrlWithAuth = authUser
-    ? `https://gemini.google.com/u/${authUser}/app`
-    : DEFAULT_APP_URL;
-
-  const rawAppUrl =
+  const rawAppUrlExplicit =
     typeof values["app-url"] === "string" && values["app-url"].length > 0
       ? values["app-url"]
-      : env.GEMINI_APP_URL || defaultUrlWithAuth;
+      : env.GEMINI_APP_URL || undefined;
 
   const rawCdpUrl =
     typeof values["cdp-url"] === "string" && values["cdp-url"].length > 0
       ? values["cdp-url"]
       : env.GEMINI_CDP_URL?.trim() || undefined;
+  const driver = parseDriver(
+    typeof values.driver === "string" && values.driver.length > 0
+      ? values.driver
+      : env.GEMINI_DRIVER ?? (rawCdpUrl ? "playwright" : "extension"),
+  );
 
   const appDataDir = getAppDataDir(env, platform);
   const rawUserDataDir =
@@ -363,6 +369,14 @@ export function loadConfig(
     : path.join(appDataDir, "bridge.json");
 
   const resolvedAuthUserPool = authUserPool ?? readBridgeAuthUserPool(bridgeConfigPath);
+  const resolvedAuthUser =
+    authUser ??
+    readBridgeAuthUser(bridgeConfigPath) ??
+    (resolvedAuthUserPool && resolvedAuthUserPool.length === 1 ? resolvedAuthUserPool[0] : undefined);
+  const defaultUrlWithAuth = resolvedAuthUser
+    ? `https://gemini.google.com/u/${resolvedAuthUser}/app`
+    : DEFAULT_APP_URL;
+  const rawAppUrl = rawAppUrlExplicit || defaultUrlWithAuth;
 
   const sessionsPath = env.GEMINI_SESSIONS_PATH?.trim()
     ? path.resolve(env.GEMINI_SESSIONS_PATH.trim())
@@ -394,8 +408,9 @@ export function loadConfig(
 
   return {
     driver,
+    legacyDomTools: parseBool(env.GEMINI_LEGACY_DOM_TOOLS, false),
     appUrl,
-    authUser,
+    authUser: resolvedAuthUser,
     ...(resolvedAuthUserPool ? { authUserPool: resolvedAuthUserPool } : {}),
     userDataDir,
     cdpUrl,

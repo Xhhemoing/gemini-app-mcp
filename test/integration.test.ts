@@ -295,6 +295,7 @@ describe("end-to-end MCP stdio server + Playwright integration", () => {
       args: [distEntry],
       env: {
         ...process.env,
+        GEMINI_DRIVER: "playwright",
         GEMINI_APP_URL: baseUrl,
         GEMINI_ALLOW_LOCAL_URL: "true",
         GEMINI_HEADLESS: "true",
@@ -520,6 +521,7 @@ describe("end-to-end MCP stdio server + Playwright integration", () => {
       args: [distEntry],
       env: {
         ...process.env,
+        GEMINI_DRIVER: "playwright",
         GEMINI_APP_URL: challengeUrl,
         GEMINI_ALLOW_LOCAL_URL: "true",
         GEMINI_HEADLESS: "true",

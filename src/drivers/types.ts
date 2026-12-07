@@ -187,7 +187,11 @@ export interface GeminiDriver {
     query?: string;
   }): Promise<{ conversations: ConversationSummary[]; gateSnapshot?: SessionSnapshot }>;
 
-  listModels(): Promise<{
+  listModels(opts?: {
+    authUser?: string;
+    forceRefresh?: boolean;
+    fastOnly?: boolean;
+  }): Promise<{
     currentModel: string | null;
     models: ModelOption[];
     gateSnapshot?: SessionSnapshot;

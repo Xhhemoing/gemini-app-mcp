@@ -57,15 +57,15 @@ npm run setup
 1. Open `chrome://extensions` in Google Chrome (where you are signed in to `https://gemini.google.com/app`).
 2. Enable **Developer mode** (top right).
 3. Click **Load unpacked** and select this repository's `extension/` directory.
-4. Click the extension icon—it auto-pairs silently (EN / 中文 UI supported) and shows **Connected**.
+4. Click the extension icon to auto-pair. It shows **Standby** until the local daemon starts, then **Connected**.
 
 ### 3. Register in Your MCP Client
 
-`--connect` automatically launches the local loopback background daemon (`127.0.0.1:17321`) on demand across macOS, Linux, and Windows.
+The Chrome extension is the default driver. `--connect` automatically launches the local loopback daemon (`127.0.0.1:17321`) on demand across macOS, Linux, and Windows.
 
 **Claude Code CLI**:
 ```bash
-claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini-app-mcp/dist/index.js --connect
+claude mcp add gemini-app -- node /abs/path/to/gemini-app-mcp/dist/index.js --connect
 ```
 
 **Cursor (`.cursor/mcp.json`) / Generic MCP JSON**:
@@ -74,10 +74,7 @@ claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini
   "mcpServers": {
     "gemini-app": {
       "command": "node",
-      "args": ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"],
-      "env": {
-        "GEMINI_DRIVER": "extension"
-      }
+      "args": ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"]
     }
   }
 }
@@ -88,7 +85,6 @@ claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini
 [mcp_servers.gemini-app]
 command = "node"
 args = ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"]
-env = { GEMINI_DRIVER = "extension" }
 ```
 
 ---
@@ -165,22 +161,23 @@ See [SECURITY.md](SECURITY.md) for the full threat model and disclosure policy.
 
 ---
 
-## Exposed MCP Tools (18)
+## Exposed MCP Tools
 
-- **Core**: `gemini_ask`, `gemini_poll` (single `jobId` or batch `jobIds`), `gemini_sessions`, `gemini_status`, `gemini_usage`, `gemini_wait_for_ready`
-- **Knowledge & Automation**: `gemini_list_notebooks` (`notebookIds`), `gemini_list_gems` (`gemId`), `gemini_tasks` (`list/get/create/update/pause/resume/confirm/delete`)
-- **History & Models**: `gemini_list_conversations`, `gemini_get_conversation`, `gemini_open_conversation`, `gemini_new_chat`, `gemini_list_models`, `gemini_select_model`
-- **DOM / Fallback**: `gemini_send_message`, `gemini_stop_generation`, `gemini_screenshot` (Playwright/CDP mode only)
+The extension exposes `gemini_ask`, `gemini_poll`, `gemini_sessions`, `gemini_status`, `gemini_usage`, `gemini_get_conversation`, `gemini_list_notebooks`, `gemini_list_gems`, and `gemini_tasks` by default.
+
+For `gemini_ask`, pass a `sessionKey` to reuse a named session, a `conversationId` to continue an existing chat, or `keepInHistory: true` to save a one-shot chat. These options, Deep Research, and Canvas automatically use session mode. Other one-shot calls use temporary mode where supported and clean up their remote chats by default. Existing callers can still pass `isolation` or `newChat`.
+
+Playwright/CDP and extension mode with `GEMINI_LEGACY_DOM_TOOLS=1` also expose `gemini_new_chat`, `gemini_send_message`, `gemini_stop_generation`, `gemini_wait_for_ready`, `gemini_list_conversations`, `gemini_open_conversation`, `gemini_list_models`, and `gemini_select_model`. `gemini_screenshot` is available only in Playwright/CDP mode.
 
 ---
 
 ## Troubleshooting
 
-- **Extension shows `Disconnected`**: Run `npm run setup`, then click **Load Local Config** (or **Import bridge.json**) in the extension popup and verify your MCP client or daemon is running on port `17321`.
+- **Extension pairing**: If the popup shows **Disconnected**, load the setup configuration or import `bridge.json` again. If it shows **Standby**, start the MCP client with `--connect` to wake the daemon.
 - **Port `17321` already in use**: Set `GEMINI_EXTENSION_PORT=17322` (or another free port) in both your MCP client env and the extension popup.
 - **`needs_login` or `needs_human_verification`**: Open `https://gemini.google.com/app` in the same Chrome profile, complete sign-in or human verification manually, then call `gemini_status`.
 - **Multi-account Google Chrome profile**: Set `authUser` (e.g., `"1"` for `/u/1/app`) in the popup or pass `authUser: "1"` in tool arguments.
-- **Playwright fallback mode**: If you explicitly use `GEMINI_DRIVER=playwright` instead of the extension bridge, install Playwright with `npm install playwright`.
+- **Playwright fallback mode**: Install Playwright with `npm install playwright`, then run the server without `--connect` and set `GEMINI_DRIVER=playwright` or provide `GEMINI_CDP_URL` to attach to an existing browser.
 
 ---
 

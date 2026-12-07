@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import { setTimeout } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -47,18 +48,21 @@ it("opens the managed tab after Chrome connects during wait_for_ready", async ()
   }
 });
 
-it("keeps one authenticated bridge available after sequential MCP clients exit", async () => {
+async function reserveEphemeralPort(): Promise<number> {
   const reservation = createServer();
   reservation.listen(0, "127.0.0.1");
   await once(reservation, "listening");
   const address = reservation.address();
   if (!address || typeof address === "string") throw new Error("Expected TCP address");
   await new Promise<void>((resolve) => reservation.close(() => resolve()));
+  return address.port;
+}
 
+it("keeps one authenticated bridge available after sequential MCP clients exit", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-background-test-"));
   const env = {
-    GEMINI_DRIVER: "extension",
-    GEMINI_EXTENSION_PORT: String(address.port),
+    GEMINI_EXTENSION_PORT: String(await reserveEphemeralPort()),
+    GEMINI_LEGACY_DOM_TOOLS: "0",
     GEMINI_BRIDGE_CONFIG_PATH: path.join(dir, "bridge.json"),
     GEMINI_EXTENSION_TOKEN: randomBytes(32).toString("hex"),
   };
@@ -72,7 +76,7 @@ it("keeps one authenticated bridge available after sequential MCP clients exit",
   const exited = once(service, "exit");
 
   try {
-    const endpoint = `http://127.0.0.1:${address.port}/mcp`;
+    const endpoint = `http://127.0.0.1:${env.GEMINI_EXTENSION_PORT}/mcp`;
     let status: number | undefined;
     for (let attempt = 0; attempt < 60; attempt++) {
       if (service.exitCode !== null) throw new Error(stderr);
@@ -104,7 +108,17 @@ it("keeps one authenticated bridge available after sequential MCP clients exit",
           env,
         }));
         const { tools } = await client.listTools();
-        expect(tools.map((tool) => tool.name)).toContain("gemini_ask");
+        expect(tools.map((tool) => tool.name).sort()).toEqual([
+          "gemini_ask",
+          "gemini_get_conversation",
+          "gemini_list_gems",
+          "gemini_list_notebooks",
+          "gemini_poll",
+          "gemini_sessions",
+          "gemini_status",
+          "gemini_tasks",
+          "gemini_usage",
+        ]);
         const result = await client.callTool({
           name: "gemini_status",
           arguments: { ensureOpen: false },
@@ -121,5 +135,49 @@ it("keeps one authenticated bridge available after sequential MCP clients exit",
     service.kill();
     await Promise.race([exited, setTimeout(2_000, undefined, { ref: false })]);
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("--serve exits once with code 0 when shutdown stalls after repeated signals", async () => {
+  const driverUrl = pathToFileURL(path.resolve("dist/drivers/extension-driver.js")).href;
+  const preload = `
+    import { ExtensionDriver } from ${JSON.stringify(driverUrl)};
+    ExtensionDriver.prototype.shutdown = function () {
+      process.send("shutdown");
+      return new Promise(() => {});
+    };
+    process.on("message", () => {
+      process.emit("SIGTERM");
+      process.emit("SIGTERM");
+      process.emit("SIGINT");
+    });
+  `;
+  const service = spawn(process.execPath, [
+    `--import=data:text/javascript,${encodeURIComponent(preload)}`,
+    path.resolve("dist/index.js"),
+    "--serve",
+  ], {
+    env: {
+      ...process.env,
+      GEMINI_EXTENSION_PORT: String(await reserveEphemeralPort()),
+      GEMINI_EXTENSION_TOKEN: randomBytes(32).toString("hex"),
+    },
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+  });
+  let shutdowns = 0;
+  service.on("message", () => { shutdowns += 1; });
+  const exited = once(service, "exit");
+  try {
+    const [ready] = await once(service.stderr, "data", { signal: AbortSignal.timeout(5_000) });
+    expect(String(ready)).toContain("bridge listening on loopback");
+    service.send("shutdown");
+    await expect(Promise.race([
+      exited,
+      setTimeout(4_500, "timed out", { ref: false }),
+    ])).resolves.toEqual([0, null]);
+    expect(shutdowns).toBe(1);
+  } finally {
+    if (service.exitCode === null && service.signalCode === null) service.kill();
+    await exited;
   }
 });

@@ -13,6 +13,7 @@ const MAX_UNAUTH_SOCKETS = 4;
 const AUTH_TIMEOUT_MS = 5_000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
 const HEARTBEAT_TIMEOUT_MS = 60_000;
+const SHUTDOWN_GRACE_MS = 1_000;
 
 export interface BridgeConfig {
   port: number;
@@ -648,14 +649,24 @@ export class ExtensionBridgeServer {
       }
       this.activeSocket = null;
     }
-    if (this.wss) {
-      await new Promise<void>((resolve) => this.wss!.close(() => resolve()));
-      this.wss = null;
+    const { wss, httpServer } = this;
+    const timeout = setTimeout(() => {
+      httpServer?.closeAllConnections?.();
+      for (const client of wss?.clients ?? []) client.terminate();
+    }, SHUTDOWN_GRACE_MS);
+    try {
+      await Promise.all([
+        wss && new Promise<void>((resolve) => wss.close(() => resolve())),
+        httpServer && new Promise<void>((resolve) => {
+          httpServer.close(() => resolve());
+          httpServer.closeIdleConnections?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
     }
-    if (this.httpServer) {
-      await new Promise<void>((resolve) => this.httpServer!.close(() => resolve()));
-      this.httpServer = null;
-    }
+    this.wss = null;
+    this.httpServer = null;
     this.started = false;
   }
 }

@@ -30,6 +30,10 @@ import {
 } from "./artifacts.js";
 import { finalizeExtraction, renderFullReportMarkdown, stripGeminiCites } from "./markdown.js";
 import type { ManagedSessionRecord, SessionStore } from "./session-store.js";
+import {
+  SlotCapabilityRouter,
+  type SlotCapabilityPublicSummary,
+} from "./slot-capabilities.js";
 
 export type JobStatus =
   | "running"
@@ -470,40 +474,24 @@ export class JobManager {
 
   private readonly inFlightAuthSlotCounts = new Map<string, number>();
   private readonly authSlotCooldownUntil = new Map<string, number>();
-  private authPoolCursor = 0;
-
-  private selectPooledAuthUser(opts: Pick<AskOptions, "authUser" | "sessionKey" | "conversationId">): string | undefined {
-    if (opts.authUser || opts.sessionKey || opts.conversationId) {
-      return opts.authUser;
-    }
-    const pool = this.driver.config?.authUserPool;
-    if (!pool || pool.length <= 1) {
-      return opts.authUser;
-    }
-    const now = Date.now();
-    const candidates = pool.filter((slot) => (this.authSlotCooldownUntil.get(slot) ?? 0) <= now);
-    const activePool = candidates.length > 0 ? candidates : pool;
-    let bestSlot = activePool[0];
-    let bestScore = Number.POSITIVE_INFINITY;
-    const len = activePool.length;
-    const startIdx = this.authPoolCursor % len;
-    for (let i = 0; i < len; i++) {
-      const slot = activePool[(startIdx + i) % len];
-      const inFlight = this.inFlightAuthSlotCounts.get(slot) ?? 0;
-      if (inFlight < bestScore) {
-        bestScore = inFlight;
-        bestSlot = slot;
-      }
-    }
-    this.authPoolCursor = (this.authPoolCursor + 1) % pool.length;
-    return bestSlot;
-  }
+  private readonly slotRouter: SlotCapabilityRouter;
 
   private markAuthSlotQuotaCooldown(slot: string | undefined): void {
     if (!slot) return;
     const pool = this.driver.config?.authUserPool;
     if (!pool || pool.length <= 1) return;
     this.authSlotCooldownUntil.set(slot, Date.now() + AUTH_SLOT_COOLDOWN_MS);
+  }
+
+  async getAccountCapabilities(opts?: {
+    forceRefresh?: boolean;
+    includeDiscovery?: boolean;
+  }): Promise<SlotCapabilityPublicSummary[]> {
+    return this.slotRouter.getAllSummaries(opts);
+  }
+
+  async selectBestUsageSlot(): Promise<string | undefined> {
+    return this.slotRouter.selectBestDefaultSlot(2);
   }
 
   constructor(
@@ -513,7 +501,15 @@ export class JobManager {
       driver.config.cleanupQueuePath ?? path.join(path.dirname(sessionStore.filePath), "cleanup-queue.json"),
     ),
   ) {
+    this.slotRouter = new SlotCapabilityRouter(
+      driver,
+      (slot) => this.inFlightAuthSlotCounts.get(slot) ?? 0,
+      (slot) => this.authSlotCooldownUntil.get(slot) ?? 0,
+    );
     const scheduleMaintenance = (reconnected = false) => {
+      if (reconnected) {
+        this.slotRouter.invalidateAll();
+      }
       void this.runMaintenance(reconnected).catch((err) => {
         this.maintenanceError = errorMessage(err);
       });
@@ -1432,8 +1428,52 @@ export class JobManager {
       ctx.disposable && typeof this.driver.deleteConversations === "function";
     const sessionRecord = ctx.existingSession;
 
-    const effectiveAuthUser =
-      opts.authUser ?? sessionRecord?.authUser ?? this.selectPooledAuthUser(opts);
+    const slotDecision = await this.slotRouter.resolveSlotForAsk({
+      explicitAuthUser: opts.authUser,
+      sessionAuthUser: sessionRecord?.authUser,
+      model: opts.model,
+      feature,
+    });
+    if (slotDecision.blockedReason) {
+      const blockedSession: SessionSnapshot = {
+        status: "quota_limited",
+        url: sessionRecord?.url ?? this.driver.config.appUrl,
+        conversationId: sessionRecord?.conversationId ?? null,
+        title: sessionRecord?.title ?? null,
+        currentModel: opts.model ?? sessionRecord?.lastModel ?? null,
+        temporaryActive: temporary,
+        connectionMode: this.driver.connectionMode,
+        actionRequired: slotDecision.blockedReason,
+      };
+      return {
+        handled: true,
+        result: {
+          ok: false,
+          job: {
+            jobId,
+            status: "quota_limited",
+            phase: "quota_limited",
+            transport: "fast_rpc",
+            requestedModel: opts.model ?? null,
+            feature,
+            isolation: ctx.isolation,
+            temporaryActive: temporary,
+            ...(opts.sessionKey ? { sessionKey: opts.sessionKey } : {}),
+            conversationId: sessionRecord?.conversationId ?? null,
+            turnIndex: null,
+            startedAt,
+            updatedAt: startedAt,
+            durationMs: 0,
+            session: blockedSession,
+            cleanup: { policy: ctx.cleanupPolicy, remoteDeleted: false },
+            error: slotDecision.blockedReason,
+          },
+          session: blockedSession,
+        },
+      };
+    }
+
+    const effectiveAuthUser = slotDecision.authUser;
 
     const job: InternalJobState = {
       jobId,
@@ -1598,29 +1638,71 @@ export class JobManager {
           feature === "default" && ctx.preparedFiles.length > 0
             ? maybeInlineSmallTextFilesForFast(opts.prompt, ctx.preparedFiles)
             : { prompt: opts.prompt, remainingFiles: ctx.preparedFiles, inlinedNames: [] };
-        const res = await this.driver.fastGenerate!({
-          jobId,
-          prompt: fastInput.prompt,
-          ...(feature !== "default" ? { feature } : {}),
-          ...(feature === "deep_research" ? { researchPlanAction: opts.researchPlanAction ?? "auto_confirm" } : {}),
-          model: opts.model,
-          ...(opts.gemId ? { gemId: opts.gemId } : {}),
-          ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
-          temporary,
-          ...(deferTemporaryDelete ? { deferTemporaryDelete: true } : {}),
-          fetchImages: Boolean(opts.downloadImagesDir || opts.includeImagesInline || feature === "create_image"),
-          files: fastInput.remainingFiles.length > 0 ? [...fastInput.remainingFiles] : undefined,
-          ...(followUpNow && activeSession?.rpcCursor
-            ? {
-                conversationId: activeSession.conversationId,
-                responseId: activeSession.rpcCursor.rid,
-                choiceId: activeSession.rpcCursor.rcid,
+        const runFastGenerateOnce = (targetAuthUser?: string) =>
+          this.driver.fastGenerate!({
+            jobId,
+            prompt: fastInput.prompt,
+            ...(feature !== "default" ? { feature } : {}),
+            ...(feature === "deep_research" ? { researchPlanAction: opts.researchPlanAction ?? "auto_confirm" } : {}),
+            model: opts.model,
+            ...(opts.gemId ? { gemId: opts.gemId } : {}),
+            ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
+            temporary,
+            ...(deferTemporaryDelete ? { deferTemporaryDelete: true } : {}),
+            fetchImages: Boolean(opts.downloadImagesDir || opts.includeImagesInline || feature === "create_image"),
+            files: fastInput.remainingFiles.length > 0 ? [...fastInput.remainingFiles] : undefined,
+            ...(followUpNow && activeSession?.rpcCursor
+              ? {
+                  conversationId: activeSession.conversationId,
+                  responseId: activeSession.rpcCursor.rid,
+                  choiceId: activeSession.rpcCursor.rcid,
+                }
+              : {}),
+            authUser: targetAuthUser,
+            timeoutMs: Math.max(5_000, ctx.deadline - Date.now()),
+            onProgress: handleProgress,
+          });
+
+        let res = await runFastGenerateOnce(resolvedAuthUser);
+
+        // Reactive downgrade shield: if Gemini silently downgraded an advanced model request,
+        // mark the slot degraded immediately and retry once on a healthy eligible slot when unpinned.
+        if (res.modelDowngraded) {
+          const usedSlot = res.authUser ?? resolvedAuthUser ?? this.driver.config.authUser;
+          this.slotRouter.recordModelDowngrade(usedSlot, opts.model ?? res.requestedModel, res.reportedModel);
+          if (
+            usedSlot &&
+            !opts.authUser &&
+            !opts.sessionKey &&
+            !opts.conversationId &&
+            !watchdogFired &&
+            !job.stopController.signal.aborted
+          ) {
+            const altDecision = await this.slotRouter.resolveSlotForAsk({
+              model: opts.model,
+              feature,
+              excludeSlots: [usedSlot],
+            });
+            if (altDecision.authUser && altDecision.authUser !== usedSlot) {
+              const downgradedCid = normalizeConversationId(res.remoteConversationId ?? res.conversationId ?? "");
+              if (downgradedCid) {
+                await enqueueAndDrainOrphans([downgradedCid], "model_downgraded_reroute", usedSlot);
               }
-            : {}),
-          authUser: resolvedAuthUser,
-          timeoutMs: Math.max(5_000, ctx.deadline - Date.now()),
-          onProgress: handleProgress,
-        });
+              if (res.orphanConversationIds && res.orphanConversationIds.length > 0) {
+                await enqueueAndDrainOrphans(res.orphanConversationIds, "fast_retry_orphan", usedSlot);
+              }
+              job.authUser = altDecision.authUser;
+              res = await runFastGenerateOnce(altDecision.authUser);
+              if (res.modelDowngraded) {
+                this.slotRouter.recordModelDowngrade(
+                  res.authUser ?? altDecision.authUser,
+                  opts.model ?? res.requestedModel,
+                  res.reportedModel,
+                );
+              }
+            }
+          }
+        }
 
         if (res.authUser !== undefined) {
           job.authUser = res.authUser;
@@ -2012,7 +2094,6 @@ export class JobManager {
     // Gemini App's Temporary Chat does not support Deep Research, Canvas, or DOM file ingestion.
     // Keep temporary eligible for zero-tab fast upload when feature='default' and no sessionKey/conversationId.
     const requiresDomSessionMode = feature === "deep_research" || feature === "canvas";
-    const requiresSessionMode = hasFiles || requiresDomSessionMode;
     if (opts.isolation === "temporary" && (opts.sessionKey || opts.conversationId)) {
       throw new Error(
         "Cannot combine isolation='temporary' with sessionKey or conversationId.",
@@ -2141,10 +2222,7 @@ export class JobManager {
       }
     }
 
-    const isolation: IsolationMode = requiresSessionMode
-      ? "session"
-      : (opts.isolation ??
-          (opts.sessionKey || opts.conversationId || keepInHistory ? "session" : "temporary"));
+    const isolation: IsolationMode = hasFiles ? "session" : requestedIsolation;
     const forceFreshSessionChat =
       Boolean(opts.newChat) ||
       (!opts.sessionKey && !opts.conversationId && !opts.allowActiveTabReuse);
@@ -2182,6 +2260,49 @@ export class JobManager {
       };
     }
 
+    const domSlotDecision = await this.slotRouter.resolveSlotForAsk({
+      explicitAuthUser: opts.authUser,
+      sessionAuthUser: fastCheck.existingSession?.authUser,
+      model: opts.model,
+      feature,
+    });
+    if (domSlotDecision.blockedReason) {
+      const nowBlocked = Date.now();
+      const blockedSession: SessionSnapshot = {
+        status: "quota_limited",
+        url: this.driver.config.appUrl,
+        conversationId: requestedConversationId(opts.conversationId),
+        title: null,
+        currentModel: opts.model ?? null,
+        temporaryActive: false,
+        connectionMode: this.driver.connectionMode,
+        actionRequired: domSlotDecision.blockedReason,
+      };
+      return {
+        ok: false,
+        job: {
+          jobId: `job_${crypto.randomBytes(6).toString("hex")}`,
+          status: "quota_limited",
+          phase: "quota_limited",
+          transport: "dom",
+          requestedModel: opts.model ?? null,
+          feature,
+          isolation,
+          temporaryActive: false,
+          ...(opts.sessionKey ? { sessionKey: opts.sessionKey } : {}),
+          conversationId: requestedConversationId(opts.conversationId),
+          turnIndex: null,
+          startedAt: nowBlocked,
+          updatedAt: nowBlocked,
+          durationMs: 0,
+          session: blockedSession,
+          cleanup: { policy: cleanupPolicy, remoteDeleted: false },
+          error: domSlotDecision.blockedReason,
+        },
+        session: blockedSession,
+      };
+    }
+
     const jobId = `job_${crypto.randomBytes(6).toString("hex")}`;
     const tabSlot = !reuseActiveTab && this.driver.supportsTabSlots?.() ? jobId : undefined;
     this.cancelIdleTabClose(tabSlot);
@@ -2203,7 +2324,7 @@ export class JobManager {
       isolation,
       temporaryActive: false,
       sessionKey: opts.sessionKey,
-      authUser: opts.authUser,
+      authUser: domSlotDecision.authUser ?? opts.authUser,
       prevUserCount: 0,
       prevResponseCount: 0,
       prevLastResponseHtmlLength: 0,
@@ -2262,11 +2383,12 @@ export class JobManager {
     };
 
     try {
+      const domAuthUser = job.authUser ?? opts.authUser;
       return await this.runInJobSlot(tabSlot, async () => {
         await this.driver.ensureReady({
           navigateIfNeeded: true,
           bringToFront: false,
-          authUser: opts.authUser,
+          authUser: domAuthUser,
         });
 
         let preSession = await this.driver.inspectSession({ ensureOpen: false });
@@ -2280,7 +2402,7 @@ export class JobManager {
               .ensureReady({
                 navigateIfNeeded: true,
                 bringToFront: false,
-                authUser: opts.authUser,
+                authUser: domAuthUser,
                 forceReload: true,
               })
               .catch(() => {});
@@ -2323,14 +2445,20 @@ export class JobManager {
             if (preSession.temporaryActive || preSession.conversationId) {
               const fresh = await this.driver.startNewChat({
                 temporary: false,
-                authUser: opts.authUser,
+                authUser: domAuthUser,
               });
               if (fresh.gateSnapshot) {
                 releasePreSubmit();
                 return { ok: false, session: fresh.gateSnapshot };
               }
             }
-            const switched = await this.driver.selectModel(opts.model);
+            let switched;
+            try {
+              switched = await this.driver.selectModel(opts.model);
+            } catch (selectErr) {
+              this.slotRouter.recordModelUnavailable(domAuthUser, opts.model);
+              throw selectErr;
+            }
             if (switched.gateSnapshot) {
               releasePreSubmit();
               return { ok: false, session: switched.gateSnapshot };
@@ -2338,7 +2466,7 @@ export class JobManager {
           }
           const res = await this.driver.startNewChat({
             temporary: true,
-            authUser: opts.authUser,
+            authUser: domAuthUser,
           });
           if (res.gateSnapshot) {
             releasePreSubmit();
@@ -2356,7 +2484,7 @@ export class JobManager {
         ) {
           const res = await this.driver.startNewChat({
             temporary: false,
-            authUser: opts.authUser,
+            authUser: domAuthUser,
           });
           if (res.gateSnapshot) {
             releasePreSubmit();
@@ -2364,7 +2492,7 @@ export class JobManager {
           }
         } else if (opts.conversationId) {
           const res = await this.driver.openConversation(opts.conversationId, {
-            authUser: opts.authUser,
+            authUser: domAuthUser,
           });
           if (res.gateSnapshot) {
             releasePreSubmit();
@@ -2376,7 +2504,7 @@ export class JobManager {
           if (existing) {
             try {
               const res = await this.driver.openConversation(existing.conversationId, {
-                authUser: opts.authUser ?? existing.authUser,
+                authUser: domAuthUser ?? existing.authUser,
               });
               if (res.gateSnapshot) {
                 releasePreSubmit();
@@ -2396,7 +2524,7 @@ export class JobManager {
           if (needFreshSession) {
             const res = await this.driver.startNewChat({
               temporary: false,
-              authUser: opts.authUser,
+              authUser: domAuthUser,
             });
             if (res.gateSnapshot) {
               releasePreSubmit();
@@ -2406,7 +2534,13 @@ export class JobManager {
         }
 
         if (opts.model && isolation !== "temporary") {
-          const res = await this.driver.selectModel(opts.model);
+          let res;
+          try {
+            res = await this.driver.selectModel(opts.model);
+          } catch (selectErr) {
+            this.slotRouter.recordModelUnavailable(domAuthUser, opts.model);
+            throw selectErr;
+          }
           if (res.gateSnapshot) {
             releasePreSubmit();
             return { ok: false, session: res.gateSnapshot };

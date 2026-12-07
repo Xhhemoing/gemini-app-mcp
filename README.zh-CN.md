@@ -57,15 +57,15 @@ npm run setup
 1. 打开已登录 Gemini 的 Chrome，进入 `chrome://extensions`。
 2. 右上角打开 **开发者模式**。
 3. 点击 **加载已解压的扩展程序**，选择本项目的 `extension/` 目录。
-4. 点击扩展图标（内置中英文双语界面），自动完成配对并显示 **已连接 / Connected**。
+4. 点击扩展图标自动配对。守护进程启动前显示 **待命 / Standby**，启动后显示 **已连接 / Connected**。
 
 ### 3. 注册到你的 MCP 客户端
 
-`--connect` 在 Windows / macOS / Linux 上均会自动按需拉起本机后台守护进程（`127.0.0.1:17321`），无需手工配置常驻服务。
+Chrome 扩展是默认驱动。`--connect` 在 Windows / macOS / Linux 上均会按需启动本地守护进程（`127.0.0.1:17321`）。
 
 **Claude Code CLI**：
 ```bash
-claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini-app-mcp/dist/index.js --connect
+claude mcp add gemini-app -- node /abs/path/to/gemini-app-mcp/dist/index.js --connect
 ```
 
 **Cursor（`.cursor/mcp.json`）/ 通用 MCP JSON**：
@@ -74,10 +74,7 @@ claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini
   "mcpServers": {
     "gemini-app": {
       "command": "node",
-      "args": ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"],
-      "env": {
-        "GEMINI_DRIVER": "extension"
-      }
+      "args": ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"]
     }
   }
 }
@@ -88,7 +85,6 @@ claude mcp add gemini-app -e GEMINI_DRIVER=extension -- node /abs/path/to/gemini
 [mcp_servers.gemini-app]
 command = "node"
 args = ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"]
-env = { GEMINI_DRIVER = "extension" }
 ```
 
 ---
@@ -165,22 +161,23 @@ env = { GEMINI_DRIVER = "extension" }
 
 ---
 
-## 全部 18 个 MCP 工具
+## MCP 工具
 
-- **核心**：`gemini_ask`、`gemini_poll`（支持单 `jobId` 与批量 `jobIds`）、`gemini_sessions`、`gemini_status`、`gemini_usage`、`gemini_wait_for_ready`
-- **知识库与自动化**：`gemini_list_notebooks`（配合 `notebookIds`）、`gemini_list_gems`（配合 `gemId`）、`gemini_tasks`（Scheduled Actions：`list/get/create/update/pause/resume/confirm/delete`）
-- **会话与模型**：`gemini_list_conversations`、`gemini_get_conversation`、`gemini_open_conversation`、`gemini_new_chat`、`gemini_list_models`、`gemini_select_model`
-- **DOM / 兼容**：`gemini_send_message`、`gemini_stop_generation`、`gemini_screenshot`（仅 Playwright/CDP 模式）
+扩展默认提供 `gemini_ask`、`gemini_poll`、`gemini_sessions`、`gemini_status`、`gemini_usage`、`gemini_get_conversation`、`gemini_list_notebooks`、`gemini_list_gems` 和 `gemini_tasks`。
+
+调用 `gemini_ask` 时，传 `sessionKey` 复用命名会话，传 `conversationId` 续接已有对话，或传 `keepInHistory: true` 保留单次对话。这三种用法以及 Deep Research、Canvas 都会自动使用会话模式。其他单次调用在支持时使用临时模式，默认清理远端对话。旧调用仍可传 `isolation` 或 `newChat`。
+
+Playwright/CDP 模式或设置了 `GEMINI_LEGACY_DOM_TOOLS=1` 的扩展模式还会提供 `gemini_new_chat`、`gemini_send_message`、`gemini_stop_generation`、`gemini_wait_for_ready`、`gemini_list_conversations`、`gemini_open_conversation`、`gemini_list_models` 和 `gemini_select_model`。`gemini_screenshot` 仅在 Playwright/CDP 模式下可用。
 
 ---
 
 ## 常见问题排查
 
-- **扩展一直显示“未连接 / Disconnected”**：先运行 `npm run setup`，再在扩展弹窗点 **读取本地配置**（或 **一键导入 bridge.json**），确认 MCP 客户端或本地守护进程正在 `17321` 端口运行。
+- **扩展配对**：弹窗显示 **未连接 / Disconnected** 时，重新读取 setup 配置或导入 `bridge.json`。显示 **待命 / Standby** 时，通过 `--connect` 启动 MCP 客户端即可唤起守护进程。
 - **端口 `17321` 冲突**：在 MCP 客户端环境变量和扩展弹窗同时修改 `GEMINI_EXTENSION_PORT`（如 `17322`）。
 - **返回 `needs_login` 或 `needs_human_verification`**：在同一 Chrome 窗口打开 `https://gemini.google.com/app` 手动完成登录或验证，再调用 `gemini_status` 即可恢复。
 - **Chrome 多账号切换**：在扩展弹窗填入账号槽位（如 `1` 对应 `/u/1/app`），或在工具参数中传 `authUser: "1"`。
-- **Playwright 兜底模式**：如显式切换 `GEMINI_DRIVER=playwright`，请确保已安装可选依赖 `npm install playwright`。
+- **Playwright 兜底模式**：用 `npm install playwright` 安装依赖，直接启动服务端入口并设置 `GEMINI_DRIVER=playwright`，或通过 `GEMINI_CDP_URL` 连接已有浏览器。
 
 ---
 

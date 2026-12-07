@@ -68,6 +68,7 @@ export function registerStatusTools(
   server: McpServer,
   driver: GeminiDriver,
   jobManager: JobManager,
+  includeLegacyDom = true,
 ): void {
   server.registerTool(
     "gemini_status",
@@ -89,14 +90,23 @@ export function registerStatusTools(
         const activeDomJobIds = jobManager.getActiveDomJobIds();
         const activeFastJobIds = jobManager.getActiveFastJobIds();
         const { activeJobs, recentJobs } = jobManager.getJobSummaries();
+        const accounts =
+          includeUsage && driver.getUsage
+            ? await jobManager.getAccountCapabilities({ includeDiscovery: true }).catch(() => [])
+            : undefined;
+        const bestUsageSlot =
+          accounts?.find((a) => a.signedIn && a.supportsAdvancedModels)?.authUser ??
+          accounts?.find((a) => a.signedIn)?.authUser;
         const usage =
           includeUsage && driver.getUsage
-            ? await driver.getUsage().catch((err) => ({
-                ok: false,
-                windows: [],
-                fetchedAt: Date.now(),
-                error: err instanceof Error ? err.message : String(err),
-              }))
+            ? await driver
+                .getUsage(bestUsageSlot ? { authUser: bestUsageSlot } : undefined)
+                .catch((err) => ({
+                  ok: false,
+                  windows: [],
+                  fetchedAt: Date.now(),
+                  error: err instanceof Error ? err.message : String(err),
+                }))
             : undefined;
         const cleanup = await jobManager.getCleanupDiagnostics();
         return okToolResult({
@@ -116,6 +126,7 @@ export function registerStatusTools(
           cleanup,
           session,
           ...(usage ? { usage } : {}),
+          ...(accounts && accounts.length > 0 ? { accounts } : {}),
         });
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));
@@ -147,14 +158,16 @@ export function registerStatusTools(
             error: `Live usage query is only supported in Chrome extension mode (current driver: ${driver.connectionMode}).`,
           });
         }
-        const usage = await driver.getUsage({ authUser, forceRefresh });
-        return okToolResult({ ...usage });
+        const targetAuthUser = authUser ?? (await jobManager.selectBestUsageSlot().catch(() => undefined));
+        const usage = await driver.getUsage({ authUser: targetAuthUser, forceRefresh });
+        return okToolResult({ ...(targetAuthUser ? { authUser: targetAuthUser } : {}), ...usage });
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));
       }
     },
   );
 
+  if (!includeLegacyDom) return;
   server.registerTool(
     "gemini_wait_for_ready",
     {
@@ -197,6 +210,7 @@ export function registerStatusTools(
     },
   );
 
+  if (driver.connectionMode === "extension") return;
   server.registerTool(
     "gemini_screenshot",
     {

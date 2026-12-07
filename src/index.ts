@@ -24,11 +24,21 @@ async function main(): Promise<void> {
     const driver = new ExtensionDriver(config, logger);
     const handler = createBackgroundMcpHandler(driver);
     await driver.getBridge().start(handler);
-    for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      process.once(signal, () => {
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      const timeout = setTimeout(() => process.exit(0), 3_000);
+      try {
         handler.dispose?.();
-        void driver.shutdown();
-      });
+        await driver.shutdown();
+      } finally {
+        clearTimeout(timeout);
+        process.exit(0);
+      }
+    };
+    for (const signal of ["SIGINT", "SIGTERM"] as const) {
+      process.on(signal, () => { void shutdown(); });
     }
     return;
   }
@@ -46,7 +56,7 @@ async function main(): Promise<void> {
       if (/cannot find package 'playwright'|err_module_not_found/i.test(msg)) {
         throw new Error(
           "Playwright driver requires the optional 'playwright' package (`npm install playwright`). " +
-            "For zero-tab Chrome extension mode, run with `GEMINI_DRIVER=extension` or `--connect`.",
+            "For zero-tab Chrome extension mode, use `--connect`.",
         );
       }
       throw err;

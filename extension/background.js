@@ -62,7 +62,7 @@ const BATCH_EXEC_MODEL_HEADER =
   "[1,null,null,null,null,null,null,null,[4,5,6,8],null,null,null,null,null,null,null]";
 const FAST_ARTIFACTS_URL_RE =
   /!?\[[^\]]*\]\(https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+\)|https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+/g;
-const dynamicModelCache = new Map(); // authSlot -> { at, models }
+const dynamicModelCache = new Map(); // authSlot -> { at, result, hexByTier }
 const DYNAMIC_MODEL_TTL_MS = 10 * 60_000;
 const VERIFICATION_URL_RE =
   /google\.com\/sorry|\/challenge\/|\/recaptcha\/|accounts\.google\.com\/v3\/signin\/challenge/i;
@@ -335,7 +335,7 @@ async function updateBadge(state) {
   if (state === "connected") {
     await chrome.action.setBadgeText({ text: "ON" });
     await chrome.action.setBadgeBackgroundColor({ color: "#16a34a" });
-  } else if (state === "gate_warning") {
+  } else if (state === "gate_warning" || state === "auth_failed") {
     await chrome.action.setBadgeText({ text: "!" });
     await chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
   } else if (state === "login_warning") {
@@ -1073,7 +1073,8 @@ async function fetchGeminiUsage(params = {}) {
 
 // --- Direct Same-Origin StreamGenerate Fast-Path (Zero Tabs, True Concurrency) ---
 
-function resolveFastModelConfig(requestedModel) {
+function resolveFastModelConfig(requestedModel, slotHexMap = null) {
+  const hexMap = slotHexMap || FAST_MODEL_HEX;
   const raw = String(requestedModel || "").trim().toLowerCase();
   const wantsLow = /-thinking-low$|-low$|-no-think$/i.test(raw);
   const wantsMedium = !wantsLow && (/-thinking-medium$|-medium$/i.test(raw));
@@ -1096,7 +1097,7 @@ function resolveFastModelConfig(requestedModel) {
     base.includes("code & complex")
   ) {
     return {
-      hexId: FAST_MODEL_HEX.carbon,
+      hexId: hexMap.carbon || FAST_MODEL_HEX.carbon,
       mode: 8,
       think: wantsLow ? 1 : wantsMedium ? 4 : 2,
       requestedLabel: requestedModel || "Carbon",
@@ -1114,7 +1115,7 @@ function resolveFastModelConfig(requestedModel) {
     base.includes("deeper analysis")
   ) {
     return {
-      hexId: FAST_MODEL_HEX.neon,
+      hexId: hexMap.neon || FAST_MODEL_HEX.neon,
       mode: 3,
       think: wantsLow ? 1 : 2,
       requestedLabel: requestedModel || "Neon",
@@ -1133,7 +1134,7 @@ function resolveFastModelConfig(requestedModel) {
     base.includes("flash")
   ) {
     return {
-      hexId: FAST_MODEL_HEX.hydrogen,
+      hexId: hexMap.hydrogen || FAST_MODEL_HEX.hydrogen,
       mode: 1,
       think: wantsLow ? 1 : 2,
       requestedLabel: requestedModel || "Hydrogen",
@@ -2122,6 +2123,7 @@ async function fastListModels(params = {}) {
   const rawModels = Array.isArray(body?.[15]) ? body[15] : [];
   const models = [];
   const seen = new Set();
+  const hexByTier = {};
   for (const ml of rawModels) {
     if (!Array.isArray(ml)) continue;
     const hexId = typeof ml[0] === "string" ? ml[0].trim() : "";
@@ -2131,12 +2133,13 @@ async function fastListModels(params = {}) {
     const label = versioned || displayName || hexId;
     if (!label || seen.has(label.toLowerCase())) continue;
     seen.add(label.toLowerCase());
-    // Dynamically refresh FAST_MODEL_HEX when Google rotates model hex IDs
+    // Track per-slot model hex IDs (avoid cross-account contamination)
     if (/^[0-9a-f]{16}$/.test(hexId)) {
       const hay = `${label} ${displayName} ${description}`.toLowerCase();
-      if (hay.includes("carbon")) FAST_MODEL_HEX.carbon = hexId;
-      else if (hay.includes("neon")) FAST_MODEL_HEX.neon = hexId;
-      else if (hay.includes("hydrogen")) FAST_MODEL_HEX.hydrogen = hexId;
+      if (hay.includes("carbon") || hay.includes("code & complex")) hexByTier.carbon = hexId;
+      else if (hay.includes("neon") || hay.includes("deeper analysis")) hexByTier.neon = hexId;
+      else if (hay.includes("hydrogen") || hay.includes("everyday help")) hexByTier.hydrogen = hexId;
+      else if (hay.includes("flash-lite") || hay.includes("flash lite")) hexByTier.flashLite = hexId;
     }
     models.push({
       label,
@@ -2149,7 +2152,7 @@ async function fastListModels(params = {}) {
     throw new Error("FAST_MODELS_EMPTY: otAQ7b returned no models.");
   }
   const result = { currentModel: null, models };
-  dynamicModelCache.set(key, { at: Date.now(), result });
+  dynamicModelCache.set(key, { at: Date.now(), result, hexByTier });
   return result;
 }
 
@@ -2922,7 +2925,8 @@ async function fastGenerate(params = {}, emitProgress = null) {
         ? "Neon"
         : "Carbon"
       : params.model;
-  const mc = resolveFastModelConfig(effectiveModel);
+  const cachedSlotModels = dynamicModelCache.get(String(authSlot));
+  const mc = resolveFastModelConfig(effectiveModel, cachedSlotModels?.hexByTier ?? null);
   const defaultTimeoutMs =
     feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : 180_000;
   const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
@@ -4158,7 +4162,7 @@ async function connectBridge() {
     socket = null;
     socketAuthenticated = false;
     lastConnectionError = ev.reason || `Disconnected (code ${ev.code})`;
-    void updateBadge(ev.code === 4001 || ev.code === 4003 ? "gate_warning" : "disconnected");
+    void updateBadge(ev.code === 4001 || ev.code === 4003 ? "auth_failed" : "disconnected");
     scheduleReconnect();
   });
 

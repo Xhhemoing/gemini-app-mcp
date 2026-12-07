@@ -9,7 +9,7 @@ const MAX_POOLED_SERVERS = 6;
 export function createBackgroundMcpHandler(driver: ExtensionDriver): RequestListener & { dispose?: () => void } {
   const state = createGeminiMcpState(driver);
   // Pre-warm 1 McpServer instance and reuse idle servers across stateless HTTP requests
-  // to avoid reconstructing all 15 Zod tool schemas on every MCP call.
+  // to avoid reconstructing tool schemas on every MCP call.
   const idlePool: McpServer[] = [createGeminiMcpServer(driver, state).server];
 
   const handler: RequestListener & { dispose?: () => void } = (req, res) => {

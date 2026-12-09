@@ -21,6 +21,7 @@
 - **Deep Research 云端脱钩**：仅在确认 `"Start research"` 阶段短时使用后台标签页，确认后立刻关闭，后续 5–45 分钟零标签页轮询云端直至出稿。
 - **无锁并发、默认 Carbon 高思考与长任务韧性**：默认路由至 `Carbon` 并开启高思考模式（默认 420s 超时，流式超时时自动保留已输出正文并标记 `partial: true`，永不默认降级到 `Hydrogen`）；支持 `Carbon` + `Neon` 零标签页双路并行调研、135s 同步软转异步、`saveToFile` 落盘全文时内联自动瘦身为 2,500 字预览、可选多账号槽位负载均衡（`GEMINI_AUTH_USER_POOL=0,1` 或在 `bridge.json` 配置 `authUserPool`）以及 `gemini_poll(jobIds=[...])` 批量轮询。
 - **真正零 Playwright 纯扩展运行**：扩展模式核心链路零顶层 `playwright` 导入，配合 `npm install --omit=optional` 即可轻量启动，无需下载浏览器内核。
+- **内置本地 OpenAI 兼容 HTTP 网关（`http://127.0.0.1:17321/v1`）**：在守护进程同端口复用 `bridge.json` Bearer 鉴权暴露 `GET /v1/models`（支持 `?include_notebooks=1` 自动列出你的 NotebookLM 笔记本）、`POST /v1/chat/completions`（流式 SSE / 非流式 JSON，内置 `gemini-fast` / `gemini-carbon` / `gemini-council` / `gemini-council-brief` / `gemini-notebook:<id>`）与 `POST /v1/images/generations`（零标签页生图返回 `b64_json`），让任意本地应用或 OpenAI SDK 零账单直连。
 
 ```mermaid
 flowchart LR
@@ -140,9 +141,11 @@ args = ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"]
   }
 }
 
-// 单次调用同时轮询多个后台任务
-{ "tool": "gemini_poll", "arguments": { "jobIds": ["job_1", "job_2"], "waitMs": 0 } }
+// 任一任务结束或等待确认研究计划时，返回全部任务快照
+{ "tool": "gemini_poll", "arguments": { "jobIds": ["job_1", "job_2"] } }
 ```
+
+`gemini_poll` 默认最多等待 25 秒。传 `waitMs: 0` 可立即获取快照。客户端订阅进度时，等待期间会收到保活通知。
 
 ---
 
@@ -163,11 +166,13 @@ args = ["/abs/path/to/gemini-app-mcp/dist/index.js", "--connect"]
 
 ## MCP 工具
 
-扩展默认提供 `gemini_ask`、`gemini_poll`、`gemini_sessions`、`gemini_status`、`gemini_usage`、`gemini_get_conversation`、`gemini_list_notebooks`、`gemini_list_gems` 和 `gemini_tasks`。
+扩展默认提供 `gemini_ask`、`gemini_poll`、`gemini_sessions`、`gemini_status`、`gemini_usage`、`gemini_get_conversation`、`gemini_list_conversations`、`gemini_list_notebooks`、`gemini_list_gems` 和 `gemini_tasks`。
 
 调用 `gemini_ask` 时，传 `sessionKey` 复用命名会话，传 `conversationId` 续接已有对话，或传 `keepInHistory: true` 保留单次对话。这三种用法以及 Deep Research、Canvas 都会自动使用会话模式。其他单次调用在支持时使用临时模式，默认清理远端对话。旧调用仍可传 `isolation` 或 `newChat`。
 
-Playwright/CDP 模式或设置了 `GEMINI_LEGACY_DOM_TOOLS=1` 的扩展模式还会提供 `gemini_new_chat`、`gemini_send_message`、`gemini_stop_generation`、`gemini_wait_for_ready`、`gemini_list_conversations`、`gemini_open_conversation`、`gemini_list_models` 和 `gemini_select_model`。`gemini_screenshot` 仅在 Playwright/CDP 模式下可用。
+`gemini_list_conversations` 在默认扩展模式下无需打开标签页即可读取 Gemini Web 历史记录（需要扩展 2.4.0 或更高版本）。列出、读取或绑定会话时可传 `authUser` 指定账号。`gemini_status(includeUsage=true)` 在 `usage` 返回所选账号配额，在 `usageByAuthUser` 返回配置池中每个账号的配额。
+
+Playwright/CDP 模式或设置了 `GEMINI_LEGACY_DOM_TOOLS=1` 的扩展模式还会提供 `gemini_new_chat`、`gemini_send_message`、`gemini_stop_generation`、`gemini_wait_for_ready`、`gemini_open_conversation`、`gemini_list_models` 和 `gemini_select_model`。`gemini_screenshot` 仅在 Playwright/CDP 模式下可用。
 
 ---
 

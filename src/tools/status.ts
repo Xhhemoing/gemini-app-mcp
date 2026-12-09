@@ -5,6 +5,7 @@ import { z } from "zod";
 import { validateSafeOutputPath } from "../core/artifacts.js";
 import type { JobManager } from "../core/job-manager.js";
 import type { GeminiDriver } from "../drivers/types.js";
+import type { UsageSnapshot } from "../types.js";
 import { errorToolResult, okToolResult } from "./helpers.js";
 
 const STATUS_INPUT = {
@@ -19,7 +20,7 @@ const STATUS_INPUT = {
   includeUsage: z
     .boolean()
     .default(false)
-    .describe("Include zero-tab 5h/7d usage quota (30s cache)."),
+    .describe("Include zero-tab 5h/7d usage (30s cache) and per-slot usage for a configured account pool."),
 };
 
 const USAGE_INPUT = {
@@ -97,17 +98,25 @@ export function registerStatusTools(
         const bestUsageSlot =
           accounts?.find((a) => a.signedIn && a.supportsAdvancedModels)?.authUser ??
           accounts?.find((a) => a.signedIn)?.authUser;
-        const usage =
-          includeUsage && driver.getUsage
-            ? await driver
-                .getUsage(bestUsageSlot ? { authUser: bestUsageSlot } : undefined)
-                .catch((err) => ({
-                  ok: false,
-                  windows: [],
-                  fetchedAt: Date.now(),
-                  error: err instanceof Error ? err.message : String(err),
-                }))
-            : undefined;
+        let usage: UsageSnapshot | undefined;
+        let usageByAuthUser: Record<string, UsageSnapshot> | undefined;
+        if (includeUsage && driver.getUsage) {
+          const getUsage = driver.getUsage.bind(driver);
+          const readUsage = (authUser?: string) =>
+            getUsage(authUser === undefined ? undefined : { authUser }).catch((err) => ({
+              ok: false,
+              windows: [],
+              fetchedAt: Date.now(),
+              error: err instanceof Error ? err.message : String(err),
+            }));
+          const pool = driver.config.authUserPool ?? [];
+          if (pool.length > 0) {
+            const entries = await Promise.all(pool.map(async (slot) => [slot, await readUsage(slot)] as const));
+            usageByAuthUser = Object.fromEntries(entries);
+          }
+          const usageSlot = bestUsageSlot ?? driver.config.authUser ?? pool[0];
+          usage = (usageSlot === undefined ? undefined : usageByAuthUser?.[usageSlot]) ?? await readUsage(usageSlot);
+        }
         const cleanup = await jobManager.getCleanupDiagnostics();
         return okToolResult({
           ok:
@@ -126,6 +135,7 @@ export function registerStatusTools(
           cleanup,
           session,
           ...(usage ? { usage } : {}),
+          ...(usageByAuthUser ? { usageByAuthUser } : {}),
           ...(accounts && accounts.length > 0 ? { accounts } : {}),
         });
       } catch (err) {
@@ -160,6 +170,22 @@ export function registerStatusTools(
         }
         const targetAuthUser = authUser ?? (await jobManager.selectBestUsageSlot().catch(() => undefined));
         const usage = await driver.getUsage({ authUser: targetAuthUser, forceRefresh });
+        const isSchemaRemoved =
+          !usage.ok &&
+          typeof usage.error === "string" &&
+          /(?:field does not exist.*ViewerRpcs\.getUserStatus|ViewerRpcs\.getUserStatus.*(?:does not exist|unimplemented))/i.test(
+            usage.error,
+          );
+        if (isSchemaRemoved && Boolean(driver.getDiagnostics().extensionConnected)) {
+          return okToolResult({
+            ...(targetAuthUser ? { authUser: targetAuthUser } : {}),
+            ...usage,
+            ok: true,
+            mode: "passive_cooldown",
+            usageFallback: true,
+            note: "Upstream ViewerRpcs.getUserStatus is no longer exposed by Google; falling back to request-level passive cooldown and slot failover.",
+          });
+        }
         return okToolResult({ ...(targetAuthUser ? { authUser: targetAuthUser } : {}), ...usage });
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));

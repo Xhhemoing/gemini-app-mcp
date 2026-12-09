@@ -2,9 +2,15 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { loadConfig } from "../src/config.js";
+import { ExtensionDriver } from "../src/drivers/extension-driver.js";
+import type { FastGenerateResult } from "../src/drivers/types.js";
+import { createLogger } from "../src/logger.js";
+import { createGeminiMcpServer } from "../src/server.js";
 
 function renderMockGeminiHtml(): string {
   return `<!DOCTYPE html>
@@ -257,6 +263,183 @@ function parseStructured<T>(result: { content?: unknown; structuredContent?: unk
   const textBlock = content.find((c) => c.type === "text" && typeof c.text === "string");
   return JSON.parse(textBlock!.text!) as T;
 }
+
+async function withExtensionMcp(
+  test: (ctx: ReturnType<typeof createGeminiMcpServer> & {
+    client: Client;
+    driver: ExtensionDriver;
+  }) => Promise<void>,
+): Promise<void> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-extension-tools-"));
+  const driver = new ExtensionDriver(loadConfig([], {
+    GEMINI_SESSIONS_PATH: path.join(dir, "sessions.json"),
+    GEMINI_CLEANUP_QUEUE_PATH: path.join(dir, "cleanup.json"),
+    GEMINI_BRIDGE_CONFIG_PATH: path.join(dir, "bridge.json"),
+  }), createLogger(false));
+  const mcp = createGeminiMcpServer(driver);
+  const client = new Client({ name: "gemini-extension-tools", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  try {
+    await mcp.server.connect(serverTransport);
+    await client.connect(clientTransport);
+    await test({ ...mcp, client, driver });
+  } finally {
+    mcp.jobManager.dispose();
+    await client.close();
+    await mcp.server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+it("lists and reads conversations zero-tab using explicit and stored account slots", async () => {
+  await withExtensionMcp(async ({ client, driver }) => {
+    const bridge = driver.getBridge();
+    vi.spyOn(bridge, "isClientConnected").mockReturnValue(true);
+    vi.spyOn(bridge, "extensionVersion", "get").mockReturnValue("2.11.0");
+    const rpc = vi.spyOn(bridge, "callRpc").mockImplementation(async (method) => {
+      if (method === "inspect_session") return { status: "disconnected" };
+      if (method === "fast_list_conversations") return [{ id: "chat_2", title: "History" }];
+      if (method === "fast_get_conversation") {
+        return {
+          conversationId: "chat_2",
+          url: "https://gemini.google.com/u/2/app/chat_2",
+          turns: [],
+        };
+      }
+      throw new Error(`Unexpected RPC ${method}`);
+    });
+    const call = (name: string, args: Record<string, string>) =>
+      client.callTool({ name, arguments: args });
+
+    const names = (await client.listTools()).tools.map(({ name }) => name);
+    expect(names).toContain("gemini_list_conversations");
+    expect(names).not.toContain("gemini_open_conversation");
+    const list = await call("gemini_list_conversations", { authUser: "2", query: "History" });
+    expect(list.structuredContent).toMatchObject({ ok: true, conversations: [{ id: "chat_2" }] });
+    expect(rpc).toHaveBeenCalledWith(
+      "fast_list_conversations", { limit: 20, query: "History", authUser: "2" }, expect.any(Number),
+    );
+    rpc.mockRejectedValueOnce(new Error("History RPC unavailable"));
+    expect((await call("gemini_list_conversations", { authUser: "2" })).isError).toBe(true);
+
+    const bound = await call("gemini_sessions", {
+      action: "bind", sessionKey: "other-account", conversationId: "chat_1", authUser: "2",
+    });
+    expect(bound.structuredContent).toMatchObject({ session: { authUser: "2" } });
+    const rebound = await call("gemini_sessions", {
+      action: "bind", sessionKey: "other-account", conversationId: "chat_2",
+    });
+    expect(rebound.structuredContent).toMatchObject({
+      session: { authUser: "2", url: "https://gemini.google.com/u/2/app/chat_2" },
+    });
+
+    for (const [args, authUser] of [
+      [{ conversationId: "chat_2" }, "2"],
+      [{ conversationId: "chat_2", authUser: "0" }, "0"],
+      [{ conversationId: "https://gemini.google.com/u/3/app/chat_2" }, "3"],
+    ] as const) {
+      expect((await call("gemini_get_conversation", args)).structuredContent).toMatchObject({
+        ok: true, transport: "fast_rpc",
+      });
+      expect(rpc).toHaveBeenLastCalledWith(
+        "fast_get_conversation", expect.objectContaining({ conversationId: "chat_2", authUser }), expect.any(Number),
+      );
+    }
+    expect(rpc.mock.calls.map(([method]) => method)).not.toContain("list_conversations");
+  });
+});
+
+it("reports per-slot usage alongside the legacy status usage snapshot", async () => {
+  await withExtensionMcp(async ({ client, driver, jobManager }) => {
+    driver.config.authUserPool = ["1", "2"];
+    vi.spyOn(jobManager, "getAccountCapabilities").mockResolvedValue([
+      { authUser: "2", signedIn: true, supportsAdvancedModels: true },
+    ] as Awaited<ReturnType<typeof jobManager.getAccountCapabilities>>);
+    const usage = { ok: true, subscriptionTier: "Pro", windows: [], fetchedAt: 100 };
+    const getUsage = vi.spyOn(driver, "getUsage").mockImplementation(async (opts) => {
+      if (opts?.authUser === "2") return usage;
+      throw new Error("Slot unavailable");
+    });
+
+    const basic = await client.callTool({ name: "gemini_status", arguments: {} });
+    expect(basic.structuredContent).not.toHaveProperty("usage");
+    expect(getUsage).not.toHaveBeenCalled();
+
+    const result = await client.callTool({ name: "gemini_status", arguments: { includeUsage: true } });
+    expect(result.structuredContent).toMatchObject({
+      usage,
+      usageByAuthUser: {
+        "1": { ok: false, windows: [], error: "Slot unavailable" },
+        "2": usage,
+      },
+    });
+    expect(getUsage.mock.calls.map(([opts]) => opts?.authUser).sort()).toEqual(["1", "2"]);
+  });
+});
+
+it("keeps default polls alive and exits batch waits for a paused plan", async () => {
+  await withExtensionMcp(async ({ client, driver, jobManager }) => {
+    let releasePlan!: (result: FastGenerateResult) => void;
+    let releasePending!: (result: FastGenerateResult) => void;
+    const plan = new Promise<FastGenerateResult>((resolve) => { releasePlan = resolve; });
+    const pending = new Promise<FastGenerateResult>((resolve) => { releasePending = resolve; });
+    vi.spyOn(driver, "fastGenerate").mockImplementation(({ prompt }) => prompt === "plan" ? plan : pending);
+    const result = {
+      text: "Research plan",
+      url: "https://gemini.google.com/app/chat",
+      conversationId: "chat",
+      reportedModel: "Carbon",
+      responseId: "r1",
+      choiceId: "rc1",
+      temporaryActive: false,
+    };
+    const planJob = (await jobManager.submitAsk({
+      prompt: "plan", wait: false, researchPlanAction: "pause", keepInHistory: true,
+    })).job!;
+    const pendingJob = (await jobManager.submitAsk({ prompt: "pending", wait: false, keepInHistory: true })).job!;
+    const poll = vi.spyOn(jobManager, "pollJobs");
+    const onprogress = vi.fn();
+    const jobIds = [pendingJob.jobId, planJob.jobId];
+    const immediate = await client.callTool({ name: "gemini_poll", arguments: { jobIds, waitMs: 0 } });
+    expect(immediate.structuredContent).toMatchObject({ jobs: [{ status: "running" }, { status: "running" }] });
+    poll.mockClear();
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const waiting = client.callTool(
+        { name: "gemini_poll", arguments: { jobIds } }, undefined, { onprogress },
+      );
+      void waiting.catch(() => {});
+      await vi.waitFor(() => expect(poll).toHaveBeenCalledWith(jobIds, expect.objectContaining({ waitMs: 25_000 })));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onprogress.mock.calls.map(([event]) => event.progress)).toEqual([1, 2]);
+      releasePlan({ ...result, awaitingResearchPlan: true });
+      expect((await waiting).structuredContent).toMatchObject({
+        jobs: [{ status: "running" }, { status: "awaiting_research_plan" }],
+      });
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onprogress).toHaveBeenCalledTimes(2);
+
+      const single = await client.callTool({
+        name: "gemini_poll", arguments: { jobId: pendingJob.jobId, waitMs: 20 },
+      }, undefined, { timeout: 500 });
+      expect(single.structuredContent).toMatchObject({ job: { status: "running" } });
+
+      const paused = await client.callTool(
+        { name: "gemini_poll", arguments: { jobIds, waitMs: 1_000 } }, undefined, { timeout: 500 },
+      );
+      expect(paused.structuredContent).toMatchObject({
+        jobs: [{ status: "running" }, { status: "awaiting_research_plan" }],
+      });
+    } finally {
+      vi.useRealTimers();
+      releasePlan({ ...result, awaitingResearchPlan: true });
+      releasePending({ ...result, conversationId: null });
+      await jobManager.pollJob(pendingJob.jobId, { waitMs: 1_000 });
+    }
+  });
+});
 
 describe("end-to-end MCP stdio server + Playwright integration", () => {
   let server: http.Server;

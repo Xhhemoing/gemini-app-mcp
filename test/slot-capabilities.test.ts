@@ -480,4 +480,64 @@ describe("SlotCapabilityRouter & JobManager auto-detection of unsupported accoun
       manager.dispose();
     }
   });
+
+  it("falls back to listModels catalog when getUsage fails with ViewerRpcs schema error and caches cooldown", async () => {
+    const getUsage = vi.fn(async () => ({
+      authUser: "1",
+      ok: false,
+      windows: [],
+      fetchedAt: Date.now(),
+      error: "Gemini rejected usage query: field does not exist: ViewerRpcs.getUserStatus",
+    }));
+    const listModels = vi.fn(async () => ({
+      currentModel: null,
+      models: [
+        { label: "4 Carbon", description: "Code & complex", selected: false, disabled: false },
+        { label: "4 Neon", description: "Deeper analysis", selected: false, disabled: false },
+      ],
+    }));
+    const manager = new JobManager(
+      {
+        connectionMode: "extension",
+        config: {
+          appUrl: "https://gemini.google.com/u/1/app",
+          quiescenceMs: 50,
+          authUser: "1",
+          authUserPool: ["1"],
+        },
+        getUsage,
+        listModels,
+        fastGenerate: vi.fn(async () => ({
+          text: "ok",
+          requestedModel: "Carbon",
+          reportedModel: "4 Carbon",
+          conversationId: null,
+          remoteConversationId: "cid_fallback",
+          authUser: "1",
+          temporaryActive: true,
+          url: "https://gemini.google.com/u/1/app",
+        })),
+      } as unknown as GeminiDriver,
+      await makeStore(),
+    );
+
+    try {
+      const summaries = await manager.getAccountCapabilities();
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]).toMatchObject({
+        authUser: "1",
+        signedIn: true,
+        supportsAdvancedModels: true,
+        maxSupportedRank: 3,
+        models: ["4 Carbon", "4 Neon"],
+      });
+      // Subsequent ask reuses cached capability and never retries broken getUsage RPC
+      const res = await manager.submitAsk({ prompt: "hello", model: "Carbon", wait: true });
+      expect(res.ok).toBe(true);
+      expect(getUsage).toHaveBeenCalledTimes(1);
+      expect(listModels).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
+    }
+  });
 });

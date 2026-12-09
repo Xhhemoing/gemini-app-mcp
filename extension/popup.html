@@ -6,185 +6,524 @@
   <style>
     :root {
       color-scheme: light dark;
-      --bg: #ffffff;
-      --fg: #111827;
-      --muted: #6b7280;
-      --border: #e5e7eb;
-      --card: #f9fafb;
-      --accent: #2563eb;
-      --ok: #16a34a;
-      --warn: #d97706;
-      --err: #dc2626;
+      --bg: #f6f4ef;
+      --surface: #ffffff;
+      --surface-2: #efece5;
+      --fg: #1d1b18;
+      --muted: #6a645b;
+      --line: rgba(29, 27, 24, 0.09);
+      --line-strong: rgba(29, 27, 24, 0.16);
+      --accent: #b86b24;
+      --accent-hover: #9f5a1b;
+      --accent-soft: rgba(184, 107, 36, 0.11);
+      --on-accent: #ffffff;
+      --ok: #1b7a55;
+      --ok-soft: rgba(27, 122, 85, 0.11);
+      --warn: #b46914;
+      --warn-soft: rgba(180, 105, 20, 0.12);
+      --err: #c23b3b;
+      --err-soft: rgba(194, 59, 59, 0.11);
+      --shadow-card: 0 1px 2px rgba(24, 20, 15, 0.04), 0 6px 18px -6px rgba(24, 20, 15, 0.08);
+      --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+      --ease-silky: cubic-bezier(0.16, 1, 0.3, 1);
     }
+
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #111318;
-        --fg: #f3f4f6;
-        --muted: #9ca3af;
-        --border: #262b36;
-        --card: #181c24;
-        --accent: #3b82f6;
+        --bg: #151412;
+        --surface: #1d1b18;
+        --surface-2: #26231f;
+        --fg: #f3efe8;
+        --muted: #a29a8f;
+        --line: rgba(255, 245, 230, 0.09);
+        --line-strong: rgba(255, 245, 230, 0.16);
+        --accent: #e5b368;
+        --accent-hover: #ecc17f;
+        --accent-soft: rgba(229, 179, 104, 0.14);
+        --on-accent: #1a150e;
+        --ok: #7bd4a8;
+        --ok-soft: rgba(123, 212, 168, 0.13);
+        --warn: #ebb363;
+        --warn-soft: rgba(235, 179, 99, 0.14);
+        --err: #ee8282;
+        --err-soft: rgba(238, 130, 130, 0.14);
+        --shadow-card: inset 0 1px 0 rgba(255, 245, 230, 0.06), 0 10px 26px -10px rgba(0, 0, 0, 0.55);
       }
     }
+
+    @supports (animation-timing-function: linear(0, 1)) {
+      :root {
+        --ease-snappy: linear(0, 0.09 2%, 0.34 6%, 0.68 12%, 0.92 20%, 1.02 31%, 1.01 44%, 1);
+        --ease-silky: linear(0, 0.06 2%, 0.24 5%, 0.53 10%, 0.79 16%, 0.94 23%, 1.012 31%, 1.018 38%, 1.004 50%, 1);
+      }
+    }
+
     * { box-sizing: border-box; }
-    body {
+
+    /* Chrome 152+ popup sizing lock: set width on BOTH html and body */
+    html, body {
       width: 344px;
       margin: 0;
-      padding: 14px;
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      font-size: 13px;
+      padding: 0;
       background: var(--bg);
       color: var(--fg);
+      font-family: "Inter", "SF Pro Text", "Segoe UI Variable", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+      font-size: 12.5px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
     }
+
+    body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Header */
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 6px;
-      margin-bottom: 12px;
+      gap: 8px;
+      padding: 2px 2px 4px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      border: 1px solid var(--line);
+    }
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
     }
     .title {
-      font-weight: 600;
-      font-size: 14px;
+      font-weight: 650;
+      font-size: 13px;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+    .subtitle {
+      font-size: 10.5px;
+      color: var(--muted);
+      letter-spacing: 0.01em;
     }
     .header-right {
       display: flex;
       align-items: center;
       gap: 6px;
+      flex-shrink: 0;
     }
-    .lang-btn {
-      padding: 2px 6px;
-      font-size: 10px;
-      border-radius: 5px;
-      color: var(--muted);
-    }
+
+    /* Live Breathing Status Pill (uses ::before so popup.js textContent never wipes the dot) */
     .pill {
-      padding: 2px 8px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px 3px 7px;
       border-radius: 999px;
       font-size: 11px;
       font-weight: 600;
-      background: var(--card);
-      border: 1px solid var(--border);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--muted);
+      transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
     }
-    .pill.ok { color: var(--ok); border-color: var(--ok); }
-    .pill.warn { color: var(--warn); border-color: var(--warn); }
-    .pill.err { color: var(--err); border-color: var(--err); }
+    .pill::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+    .pill.ok {
+      color: var(--ok);
+      background: var(--ok-soft);
+      border-color: transparent;
+    }
+    .pill.ok::before {
+      animation: pulse-dot 2.2s ease-in-out infinite;
+    }
+    .pill.warn {
+      color: var(--warn);
+      background: var(--warn-soft);
+      border-color: transparent;
+    }
+    .pill.err {
+      color: var(--err);
+      background: var(--err-soft);
+      border-color: transparent;
+    }
+
+    @keyframes pulse-dot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+
+    /* Concentric Surface Cards (outer 14px = inner 8px + 6px inset) */
     .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
       padding: 10px;
-      margin-bottom: 10px;
+      box-shadow: var(--shadow-card);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
     }
+
+    /* Magnetic Primary Toggle Row */
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 8px;
+      border-radius: 9px;
+      background: var(--surface-2);
+      cursor: pointer;
+    }
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 550;
+      font-size: 12.5px;
+      color: var(--fg);
+      user-select: none;
+    }
+    .toggle-label svg {
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 34px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+    .slider {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--line-strong);
+      transition: background-color 200ms var(--ease-silky);
+      cursor: pointer;
+    }
+    .slider::before {
+      content: "";
+      position: absolute;
+      left: 2px;
+      top: 2px;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+      transition: transform 240ms var(--ease-snappy);
+    }
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+    .switch input:checked + .slider::before {
+      transform: translateX(14px);
+    }
+    .switch input:focus-visible + .slider {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Rows & Buttons */
+    .row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .row > * { flex: 1; min-width: 0; }
+
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 7px 10px;
+      min-height: 32px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+      color: var(--fg);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: transform 140ms var(--ease-snappy), background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+    }
+    button:hover {
+      border-color: var(--line-strong);
+      background: var(--bg);
+    }
+    button:active {
+      transform: scale(0.96);
+    }
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: transparent;
+      color: var(--on-accent);
+    }
+    button.primary:hover {
+      background: var(--accent-hover);
+      border-color: transparent;
+    }
+    .lang-btn {
+      min-height: 24px;
+      padding: 2px 7px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border-radius: 6px;
+      color: var(--muted);
+      background: transparent;
+      border-color: var(--line);
+    }
+    .lang-btn:hover {
+      color: var(--fg);
+      background: var(--surface);
+    }
+
+    /* Collapsible Advanced Settings Drawer */
+    details.drawer {
+      border-top: 1px solid var(--line);
+      padding-top: 8px;
+    }
+    details.drawer > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 550;
+      color: var(--muted);
+      cursor: pointer;
+      padding: 2px 2px;
+      user-select: none;
+      transition: color 150ms ease;
+    }
+    details.drawer > summary::-webkit-details-marker { display: none; }
+    details.drawer > summary:hover { color: var(--fg); }
+    details.drawer > summary .chev {
+      transition: transform 220ms var(--ease-snappy);
+    }
+    details.drawer[open] > summary .chev {
+      transform: rotate(180deg);
+    }
+    .drawer-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    /* Form Fields */
     .field {
-      margin-bottom: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
     }
-    .field:last-child { margin-bottom: 0; }
     label {
       display: block;
-      font-size: 11px;
+      font-size: 10.5px;
+      font-weight: 550;
       color: var(--muted);
-      margin-bottom: 3px;
     }
     input[type="text"],
     input[type="password"],
     input[type="number"] {
       width: 100%;
       padding: 6px 8px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
+      border-radius: 7px;
+      border: 1px solid var(--line);
       background: var(--bg);
       color: var(--fg);
+      font-family: inherit;
       font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
     }
-    .row {
-      display: flex;
-      gap: 8px;
-      align-items: center;
+    input[type="number"],
+    input[type="password"] {
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      font-size: 11.5px;
     }
-    .row > * { flex: 1; }
-    .toggle-row {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 8px;
-    }
-    button {
-      padding: 7px 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--fg);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    button.primary {
-      background: var(--accent);
+    input:focus {
+      outline: none;
       border-color: var(--accent);
-      color: #fff;
+      box-shadow: 0 0 0 2.5px var(--accent-soft);
     }
-    button:hover { opacity: 0.92; }
+
+    /* Status & Meta */
     .meta {
-      font-size: 11px;
+      display: flex;
+      align-items: flex-start;
+      gap: 7px;
+      font-size: 11.5px;
       color: var(--muted);
-      word-break: break-all;
+      word-break: break-word;
       line-height: 1.45;
+      padding: 2px 2px 0;
+    }
+    .meta svg {
+      flex-shrink: 0;
+      margin-top: 1px;
+      color: var(--muted);
     }
     .msg {
       font-size: 11px;
-      margin-top: 6px;
-      min-height: 15px;
       color: var(--muted);
+      padding: 0 2px;
+    }
+    .msg:empty {
+      display: none;
+    }
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
     }
   </style>
 </head>
 <body>
   <div class="header">
-    <div class="title">Gemini App MCP Bridge</div>
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+          <path d="M12 3.5l2.3 5.7 5.7 2.3-5.7 2.3-2.3 5.7-2.3-5.7-5.7-2.3 5.7-2.3L12 3.5Z" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="title">Gemini App Bridge</div>
+        <div class="subtitle" data-i18n="subtitle">Local Bridge</div>
+      </div>
+    </div>
     <div class="header-right">
       <button id="lang-btn" class="lang-btn" title="Switch language">中文</button>
-      <span id="status-pill" class="pill">Checking...</span>
+      <span id="status-pill" class="pill" data-i18n="checking">Checking...</span>
     </div>
   </div>
 
   <div class="card">
-    <div class="row" style="margin-bottom: 10px;">
-      <button id="import-btn" class="primary" data-i18n="importBtn">Import bridge.json</button>
-      <button id="auto-load-btn" data-i18n="autoLoadBtn">Load Local Config</button>
+    <label class="toggle-row" for="enabled">
+      <span class="toggle-label">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M9.5 14.5l5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          <path d="M11 7l1.8-1.8a3.8 3.8 0 0 1 5.4 5.4L16.4 12.4M13 17l-1.8 1.8a3.8 3.8 0 0 1-5.4-5.4L7.6 11.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+        </svg>
+        <span data-i18n="enableBridge">Enable Local Bridge</span>
+      </span>
+      <span class="switch">
+        <input id="enabled" type="checkbox" checked />
+        <span class="slider"></span>
+      </span>
+    </label>
+
+    <div class="row">
+      <button id="import-btn" class="primary">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 4v11m0 0l-4-4m4 4l4-4M5 17.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-1.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span data-i18n="importBtn">Import bridge.json</span>
+      </button>
+      <button id="auto-load-btn">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4.5 12a7.5 7.5 0 0 1 13.1-5M19.5 12a7.5 7.5 0 0 1-13.1 5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/>
+          <path d="M17.6 4.5v2.8h-2.8M6.4 19.5v-2.8h2.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span data-i18n="autoLoadBtn">Load Local Config</span>
+      </button>
       <input id="import-file" type="file" accept=".json,application/json" style="display: none;" />
     </div>
-    <div class="toggle-row">
-      <span data-i18n="enableBridge">Enable Local Bridge</span>
-      <input id="enabled" type="checkbox" checked />
-    </div>
-    <div class="row field">
-      <div>
-        <label for="port" data-i18n="portLabel">Local Port (127.0.0.1)</label>
-        <input id="port" type="number" min="1024" max="65535" value="17321" />
-      </div>
-      <div>
-        <label for="auth-user" data-i18n="authUserLabel">Account Slot (/u/N, optional)</label>
-        <input id="auth-user" type="text" placeholder="Blank for default /app" />
-      </div>
-    </div>
-    <div class="field">
-      <label for="token" data-i18n="tokenLabel">Pairing Token (or paste full bridge.json)</label>
-      <input id="token" type="password" placeholder="Paste token or full JSON" autocomplete="off" />
-    </div>
-    <div class="row" style="margin-top: 8px;">
-      <button id="save-btn" data-i18n="saveBtn">Save &amp; Connect</button>
-      <button id="reconnect-btn" data-i18n="reconnectBtn">Reconnect</button>
-    </div>
-    <div id="feedback" class="msg"></div>
-  </div>
 
-  <div class="card">
-    <div id="tab-info" class="meta">Isolated background tab: none (zero-tab RPC active)</div>
-    <div class="row" style="margin-top: 8px;">
-      <button id="jump-btn" data-i18n="jumpBtn">Open Isolated Tab</button>
-      <button id="reset-btn" data-i18n="resetBtn">Reset Tab</button>
-    </div>
+    <details class="drawer">
+      <summary>
+        <span data-i18n="drawerSummary">Connection &amp; Tab Settings</span>
+        <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M6.5 9.5L12 15l5.5-5.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </summary>
+      <div class="drawer-body">
+        <div class="row">
+          <div class="field">
+            <label for="port" data-i18n="portLabel">Local Port (127.0.0.1)</label>
+            <input id="port" type="number" min="1024" max="65535" value="17321" />
+          </div>
+          <div class="field">
+            <label for="auth-user" data-i18n="authUserLabel">Account Slot (/u/N, optional)</label>
+            <input id="auth-user" type="text" placeholder="Blank for default /app" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="token" data-i18n="tokenLabel">Pairing Token (or paste full bridge.json)</label>
+          <input id="token" type="password" placeholder="Paste token or full JSON" autocomplete="off" />
+        </div>
+        <div class="row">
+          <button id="save-btn" class="primary" data-i18n="saveBtn">Save &amp; Connect</button>
+          <button id="reconnect-btn" data-i18n="reconnectBtn">Reconnect</button>
+        </div>
+        <div class="meta">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3.5" y="5" width="17" height="14" rx="2.5" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.65"/>
+            <path d="M3.5 9.5h17" stroke="currentColor" stroke-width="1.65"/>
+          </svg>
+          <span id="tab-info" data-i18n="tabNone">Background direct mode active</span>
+        </div>
+        <div class="row">
+          <button id="jump-btn">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M14 5h5v5M19 5l-8.5 8.5M10 6.5H6.5A2 2 0 0 0 4.5 8.5v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V14" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span data-i18n="jumpBtn">Open Isolated Tab</span>
+          </button>
+          <button id="reset-btn">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 12a7 7 0 1 1 2 4.9M5 16.5V12h4.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span data-i18n="resetBtn">Reset Tab</span>
+          </button>
+        </div>
+      </div>
+    </details>
+
+    <div id="feedback" class="msg"></div>
   </div>
 
   <script src="popup.js"></script>

@@ -63,12 +63,18 @@ const BATCH_EXEC_MODEL_HEADER =
 const FAST_ARTIFACTS_URL_RE =
   /!?\[[^\]]*\]\(https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+\)|https?:\/\/googleusercontent\.com\/(?:image_generation_content|youtube_content|map_content|search_content|deep_research_confirmation_content|immersive_entry_chip)\/\d+/g;
 const dynamicModelCache = new Map(); // authSlot -> { at, result, hexByTier }
+const inFlightModelFetches = new Map(); // authSlot -> { promise, waiters, controller }
 const DYNAMIC_MODEL_TTL_MS = 10 * 60_000;
+const FAST_UPLOAD_CONCURRENCY = 2;
+let activeFastUploadCount = 0;
+const fastUploadWaitQueue = [];
 const VERIFICATION_URL_RE =
   /google\.com\/sorry|\/challenge\/|\/recaptcha\/|accounts\.google\.com\/v3\/signin\/challenge/i;
 const LOGIN_HOST_RE = /^(accounts|workspace)\.google\.com$/i;
 
 let socket = null;
+let connectingPromise = null;
+const socketFastControllers = new WeakMap();
 let socketAuthenticated = false;
 let socketCreatedAtMs = 0;
 let lastSocketInboundMs = 0;
@@ -78,6 +84,7 @@ let lastConnectionError = null;
 let lastStatusSummary = "disconnected";
 let activeManagedTabId = null;
 const slotManagedTabs = new Map(); // non-default tabSlot -> tabId
+const slotAuthUsers = new Map(); // non-default tabSlot -> authUser
 const slotLastActivityMs = new Map(); // non-default tabSlot -> ms
 const slotLifecycleTails = new Map(); // tabSlot -> Promise
 const managedScriptsByTabId = new Map(); // tabId -> { tabId, url, ready }
@@ -305,6 +312,7 @@ async function setManagedTabId(tabId, tabSlot = "default") {
       }
     } else {
       slotManagedTabs.delete(slot);
+      slotAuthUsers.delete(slot);
       slotLastActivityMs.delete(slot);
     }
     await persistSlotManagedTabs();
@@ -613,7 +621,8 @@ async function ensureManagedTabLocked(options = {}) {
   const { navigateIfNeeded = true, bringToFront = false, authUser, forceReload = false, tabSlot } = options;
   const slot = normalizeTabSlot(tabSlot);
   const settings = await getSettings();
-  const effectiveAuthUser = authUser ?? sessionAuthUser ?? settings.authUser;
+  const slotAuth = slot === "default" ? sessionAuthUser : slotAuthUsers.get(slot);
+  const effectiveAuthUser = authUser ?? slotAuth ?? settings.authUser;
   const appUrl = buildAppBaseUrl(effectiveAuthUser);
 
   let tab = await findExistingManagedTab(slot);
@@ -678,6 +687,9 @@ async function ensureManagedTabLocked(options = {}) {
   if (!tab.discarded && !isErrorPageUrl(finalUrl) && tab.status === "complete" && isGeminiOrigin(finalUrl) && !classifyOffOriginUrl(finalUrl)) {
     await ensureManagedScripts(tab);
   }
+  if (slot !== "default" && (authUser ?? slotAuth) !== undefined) {
+    slotAuthUsers.set(slot, authUser ?? slotAuth);
+  }
   void sweepOrphanManagedTabs(tab.id).catch(() => {});
   return tab;
 }
@@ -686,14 +698,15 @@ function ensureManagedTab(options = {}) {
   return withTabLifecycle(() => ensureManagedTabLocked(options), options?.tabSlot);
 }
 
-function resetManagedTab(tabSlot) {
+function resetManagedTab(tabSlot, authUser) {
   const slot = normalizeTabSlot(tabSlot);
   return withTabLifecycle(async () => {
+    const slotAuth = slotAuthUsers.get(slot);
     const existing = await findExistingManagedTab(slot);
     if (existing) await chrome.tabs.remove(existing.id).catch(() => {});
     await setManagedTabId(null, slot);
     lastRpcActivityMs = Date.now();
-    return ensureManagedTabLocked({ navigateIfNeeded: true, bringToFront: false, tabSlot: slot });
+    return ensureManagedTabLocked({ navigateIfNeeded: true, bringToFront: false, tabSlot: slot, authUser: authUser ?? slotAuth });
   }, slot);
 }
 
@@ -892,9 +905,9 @@ async function recycleIdleSlotTabs() {
 }
 
 function recycleIdleManagedTab() {
-  if (inFlightRpcCount > 0) return;
-  return withTabLifecycle(async () => {
-    await recycleIdleSlotTabs();
+  if (inFlightRpcCount > 0) return Promise.resolve();
+  const slotRecycleTask = recycleIdleSlotTabs().catch(() => {});
+  const defaultRecycleTask = withTabLifecycle(async () => {
     const { activityMs } = await readPersistedTabState();
     if (!isManagedTabIdle(activityMs)) return;
     const tab = await findExistingManagedTab();
@@ -936,16 +949,43 @@ function recycleIdleManagedTab() {
     await setManagedTabId(null);
     await sweepOrphanManagedTabs(null);
   });
+  return Promise.all([slotRecycleTask, defaultRecycleTask]).then(() => {});
 }
 
 function parseGeminiUsagePayload(rawText, fetchedAt) {
-  const start = rawText.indexOf("[");
-  if (start < 0) {
-    throw new Error("Gemini returned unreadable usage response (expected JSON array).");
+  const text = String(rawText || "");
+  const start = text.indexOf("[");
+  let payloads = null;
+  if (start >= 0) {
+    try {
+      const parsed = JSON.parse(text.slice(start));
+      if (Array.isArray(parsed)) payloads = parsed;
+    } catch {
+      // Fall back to line-by-line chunk parsing for multipart GraphQL responses
+    }
   }
-  const payloads = JSON.parse(rawText.slice(start));
-  for (const item of Array.isArray(payloads) ? payloads : []) {
-    const info = item?.data?.viewer?.rpcs?.getUsageInfo;
+  if (!payloads) {
+    const chunks = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith("[") && !line.startsWith("{")) continue;
+      try {
+        const parsedLine = JSON.parse(line);
+        if (Array.isArray(parsedLine)) chunks.push(...parsedLine);
+        else if (parsedLine && typeof parsedLine === "object") chunks.push(parsedLine);
+      } catch {
+        // ignore non-JSON framing lines
+      }
+    }
+    if (chunks.length === 0) {
+      throw new Error("Gemini returned unreadable usage response (expected JSON array).");
+    }
+    payloads = chunks;
+  }
+
+  let firstError = null;
+  for (const item of payloads) {
+    const info = item?.data?.viewer?.rpcs?.getUsageInfo ?? item?.data?.getUsageInfo;
     if (info) {
       const rawPools = Array.isArray(info.pools) ? info.pools : [];
       const windows = [];
@@ -971,17 +1011,18 @@ function parseGeminiUsagePayload(rawText, fetchedAt) {
         fetchedAt,
       };
     }
-    if (Array.isArray(item?.errors) && item.errors.length > 0) {
-      throw new Error(`Gemini rejected usage query: ${item.errors[0]?.message || "unknown error"}`);
+    if (!firstError && Array.isArray(item?.errors) && item.errors.length > 0) {
+      firstError = new Error(
+        `Gemini rejected usage query: ${item.errors[0]?.message || "unknown error"}`,
+      );
     }
   }
+  if (firstError) throw firstError;
   throw new Error("Gemini usage reply did not include getUsageInfo.");
 }
 
 async function fetchGeminiUsage(params = {}) {
-  const settings = await getSettings();
-  const rawSlot = String(params.authUser ?? sessionAuthUser ?? settings.authUser ?? "").trim();
-  const authSlot = /^\d+$/.test(rawSlot) ? Number.parseInt(rawSlot, 10) : 0;
+  const authSlot = await resolveEffectiveAuthSlot(params);
   const cacheKey = String(authSlot);
   const forceRefresh = Boolean(params.forceRefresh);
   const now = Date.now();
@@ -995,10 +1036,15 @@ async function fetchGeminiUsage(params = {}) {
     if (existing.promise && !existing.snapshot && !existing.failed) {
       return existing.promise;
     }
-    if (existing.snapshot && age < USAGE_FRESH_MS) {
+    if (existing.snapshot && !existing.failed && age < USAGE_FRESH_MS) {
       return { ...existing.snapshot, cached: true };
     }
-    if (existing.failed && age < (askedAgain ? USAGE_FRESH_MS : USAGE_RETRY_MS)) {
+    const retryWindowMs = existing.schemaError
+      ? USAGE_RETRY_MS
+      : askedAgain
+        ? USAGE_FRESH_MS
+        : USAGE_RETRY_MS;
+    if (existing.failed && age < retryWindowMs) {
       return { ...existing.snapshot, cached: true };
     }
   }
@@ -1010,7 +1056,7 @@ async function fetchGeminiUsage(params = {}) {
   });
   const url = `${base}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${qs}`;
 
-  const entry = { at: now, promise: null, snapshot: null, failed: false };
+  const entry = { at: now, promise: null, snapshot: null, failed: false, schemaError: false };
   entry.promise = (async () => {
     try {
       const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -1055,12 +1101,16 @@ async function fetchGeminiUsage(params = {}) {
       }
       return snapshot;
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
       entry.failed = true;
+      entry.schemaError = /field does not exist|ViewerRpcs|UNIMPLEMENTED|INVALID_ARGUMENT/i.test(
+        errMsg,
+      );
       const snapshot = {
         ok: false,
         windows: [],
         fetchedAt: Date.now(),
-        error: err instanceof Error ? err.message : String(err),
+        error: errMsg,
       };
       entry.snapshot = snapshot;
       return snapshot;
@@ -1144,20 +1194,15 @@ function resolveFastModelConfig(requestedModel, slotHexMap = null) {
 }
 
 const inFlightTokenFetches = new Map();
-const activeFastControllers = new Map(); // jobId -> { controller, cancelled: boolean }
+const activeFastControllers = new Map(); // jobId -> AbortController
 let fastReqIdCounter = 100_000 + Math.floor(Math.random() * 800_000);
 
 function cancelFastGenerateJob(jobId) {
   const key = typeof jobId === "string" ? jobId.trim() : "";
   if (!key) return { cancelled: false };
-  const entry = activeFastControllers.get(key);
-  if (!entry) return { cancelled: false };
-  entry.cancelled = true;
-  try {
-    entry.controller.abort();
-  } catch {
-    // ignore
-  }
+  const controller = activeFastControllers.get(key);
+  if (!controller) return { cancelled: false };
+  controller.abort();
   activeFastControllers.delete(key);
   return { cancelled: true };
 }
@@ -1280,75 +1325,195 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
   }
 }
 
-async function uploadFastAttachment(authSlot, file, timeoutMs = 30_000, parentSignal = null) {
+function withFastUploadSlot(parentSignal, fn) {
+  return new Promise((resolve, reject) => {
+    const launch = () => {
+      if (parentSignal?.aborted) {
+        reject(parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
+        return;
+      }
+      activeFastUploadCount += 1;
+      Promise.resolve()
+        .then(fn)
+        .then(resolve, reject)
+        .finally(() => {
+          activeFastUploadCount = Math.max(0, activeFastUploadCount - 1);
+          while (fastUploadWaitQueue.length > 0 && activeFastUploadCount < FAST_UPLOAD_CONCURRENCY) {
+            const next = fastUploadWaitQueue.shift();
+            if (next && !next.cancelled) {
+              next.cleanup();
+              next.run();
+              break;
+            }
+          }
+        });
+    };
+    if (activeFastUploadCount < FAST_UPLOAD_CONCURRENCY) {
+      launch();
+      return;
+    }
+    const waiter = {
+      cancelled: false,
+      cleanup: () => {
+        if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+          parentSignal.removeEventListener("abort", onAbort);
+        }
+      },
+      run: launch,
+    };
+    const onAbort = () => {
+      if (waiter.cancelled) return;
+      waiter.cancelled = true;
+      waiter.cleanup();
+      const idx = fastUploadWaitQueue.indexOf(waiter);
+      if (idx >= 0) fastUploadWaitQueue.splice(idx, 1);
+      reject(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
+    };
+    if (parentSignal) {
+      if (parentSignal.aborted) {
+        onAbort();
+        return;
+      }
+      if (typeof parentSignal.addEventListener === "function") {
+        parentSignal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+    fastUploadWaitQueue.push(waiter);
+  });
+}
+
+function sleepWithAbort(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function uploadFastAttachment(authSlot, file, timeoutMs = 45_000, parentSignal = null) {
   if (!file || typeof file.base64 !== "string" || !file.name) {
     throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment payload.");
   }
   const bytes = base64ToUint8Array(file.base64);
-  const blob = new Blob([bytes], { type: file.mimeType || "application/octet-stream" });
-  const form = new FormData();
-  form.append("file", blob, file.name);
+  const mimeType = file.mimeType || "application/octet-stream";
+  const uploadDeadline = Date.now() + Math.max(2_000, Number(timeoutMs) || 45_000);
 
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const onParentAbort = () =>
-    controller?.abort(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      onParentAbort();
-    } else if (typeof parentSignal.addEventListener === "function") {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+  return withFastUploadSlot(parentSignal, async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (parentSignal?.aborted) {
+        throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
+      }
+      const remaining = Math.max(1_000, uploadDeadline - Date.now());
+      const attemptTimeoutMs = Math.min(20_000, remaining);
+      const blob = new Blob([bytes], { type: mimeType });
+      const form = new FormData();
+      form.append("file", blob, file.name);
+
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const onParentAbort = () =>
+        controller?.abort(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
+      if (parentSignal) {
+        if (parentSignal.aborted) {
+          onParentAbort();
+        } else if (typeof parentSignal.addEventListener === "function") {
+          parentSignal.addEventListener("abort", onParentAbort, { once: true });
+        }
+      }
+      const timer = controller
+        ? setTimeout(
+            () =>
+              controller.abort(
+                new Error(`UPLOAD_TIMEOUT: Attachment "${file.name}" upload exceeded ${attemptTimeoutMs}ms.`),
+              ),
+            attemptTimeoutMs,
+          )
+        : null;
+      try {
+        const res = await fetch("https://content-push.googleapis.com/upload/", {
+          method: "POST",
+          credentials: "include",
+          redirect: "manual",
+          headers: {
+            "Push-ID": "feeds/mcudyrk2a4khkz",
+            ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
+          },
+          body: form,
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (
+          res.type === "opaqueredirect" ||
+          (res.status >= 300 && res.status < 400) ||
+          res.status === 401 ||
+          res.status === 403
+        ) {
+          throw new Error("NEEDS_LOGIN: Google session rejected attachment upload.");
+        }
+        if (res.status >= 500) {
+          throw Object.assign(
+            new Error(`FAST_UPLOAD_FALLBACK: content-push returned HTTP ${res.status}.`),
+            { retryableUpload: true },
+          );
+        }
+        if (!res.ok) {
+          throw new Error(`FAST_UPLOAD_FALLBACK: content-push returned HTTP ${res.status}.`);
+        }
+        const uploadPath = (await res.text()).trim();
+        if (!uploadPath.startsWith("/contrib_service/")) {
+          throw new Error(`FAST_UPLOAD_FALLBACK: Unexpected content-push response (${uploadPath.slice(0, 80)}).`);
+        }
+        return {
+          uploadPath,
+          name: file.name,
+          mimeType,
+        };
+      } catch (err) {
+        if (parentSignal?.aborted) {
+          throw err;
+        }
+        const reason = controller?.signal?.reason;
+        const reasonMsg =
+          reason instanceof Error ? reason.message : typeof reason === "string" && reason ? reason : "";
+        const msg = reasonMsg || (err instanceof Error ? err.message : String(err));
+        const isRetryable =
+          Boolean(err && typeof err === "object" && err.retryableUpload) ||
+          msg.startsWith("UPLOAD_TIMEOUT:") ||
+          (!msg.startsWith("NEEDS_LOGIN:") &&
+            !msg.startsWith("FAST_UPLOAD_FALLBACK:") &&
+            /failed to fetch|network|econnreset|socket|load failed|err_connection|timeout|aborted/i.test(msg));
+        if (attempt === 0 && isRetryable && uploadDeadline - Date.now() > 700) {
+          await sleepWithAbort(600, parentSignal);
+          if (parentSignal?.aborted) {
+            throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
+          }
+          continue;
+        }
+        if (msg.startsWith("NEEDS_LOGIN:") || msg.startsWith("FAST_UPLOAD_FALLBACK:")) {
+          throw new Error(msg);
+        }
+        throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+          parentSignal.removeEventListener("abort", onParentAbort);
+        }
+      }
     }
-  }
-  const timer = controller
-    ? setTimeout(
-        () => controller.abort(new Error(`UPLOAD_TIMEOUT: Attachment "${file.name}" upload exceeded ${timeoutMs}ms.`)),
-        timeoutMs,
-      )
-    : null;
-  try {
-    const res = await fetch("https://content-push.googleapis.com/upload/", {
-      method: "POST",
-      credentials: "include",
-      headers: {
-        "Push-ID": "feeds/mcudyrk2a4khkz",
-        ...(authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {}),
-      },
-      body: form,
-      ...(controller ? { signal: controller.signal } : {}),
-    });
-    if (res.status === 401 || res.status === 403) {
-      throw new Error("NEEDS_LOGIN: Google session rejected attachment upload.");
-    }
-    if (!res.ok) {
-      throw new Error(`FAST_UPLOAD_FALLBACK: content-push returned HTTP ${res.status}.`);
-    }
-    const uploadPath = (await res.text()).trim();
-    if (!uploadPath.startsWith("/contrib_service/")) {
-      throw new Error(`FAST_UPLOAD_FALLBACK: Unexpected content-push response (${uploadPath.slice(0, 80)}).`);
-    }
-    return {
-      uploadPath,
-      name: file.name,
-      mimeType: file.mimeType || "application/octet-stream",
-    };
-  } catch (err) {
-    if (parentSignal?.aborted) {
-      throw err;
-    }
-    const reason = controller?.signal?.reason;
-    const reasonMsg =
-      reason instanceof Error ? reason.message : typeof reason === "string" && reason ? reason : "";
-    const msg = reasonMsg || (err instanceof Error ? err.message : String(err));
-    if (msg.startsWith("NEEDS_LOGIN:") || msg.startsWith("FAST_UPLOAD_FALLBACK:")) {
-      throw new Error(msg);
-    }
-    throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (parentSignal && typeof parentSignal.removeEventListener === "function") {
-      parentSignal.removeEventListener("abort", onParentAbort);
-    }
-  }
+    throw new Error(`FAST_UPLOAD_FALLBACK: Attachment "${file.name}" exhausted upload retries.`);
+  });
 }
 
 function getJspbField(container, index) {
@@ -1436,36 +1601,78 @@ function uint8ArrayToBase64(bytes) {
   return btoa(bin);
 }
 
-async function fetchGeneratedImagesZeroTab(rawImages, parentSignal = null) {
+function appendImageAuthUserParam(rawUrl, authSlot) {
+  if (!(Number(authSlot) > 0)) return null;
+  try {
+    const u = new URL(rawUrl);
+    if (u.searchParams.get("authuser") === String(authSlot)) return null;
+    u.searchParams.set("authuser", String(authSlot));
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function fetchGeneratedImagesZeroTab(rawImages, parentSignal = null, authSlot = 0) {
   if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
   const limited = rawImages.slice(0, 4);
+  const fetchCandidate = async (targetUrl, credentialsMode) => {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const onParentAbort = () => controller?.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) controller?.abort();
+      else if (typeof parentSignal.addEventListener === "function") {
+        parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+    const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
+    try {
+      return await fetch(targetUrl, {
+        method: "GET",
+        credentials: credentialsMode,
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+        parentSignal.removeEventListener("abort", onParentAbort);
+      }
+    }
+  };
   return Promise.all(
     limited.map(async (img) => {
       try {
-        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-        const onParentAbort = () => controller?.abort();
-        if (parentSignal) {
-          if (parentSignal.aborted) controller?.abort();
-          else if (typeof parentSignal.addEventListener === "function") {
-            parentSignal.addEventListener("abort", onParentAbort, { once: true });
+        let res = await fetchCandidate(img.url, "include");
+        let lastStatus = res.status;
+        if ((res.status === 401 || res.status === 403) && !parentSignal?.aborted && Number(authSlot) > 0) {
+          const authUrl = appendImageAuthUserParam(img.url, authSlot);
+          if (authUrl) {
+            try {
+              const authRes = await fetchCandidate(authUrl, "include");
+              res = authRes;
+              lastStatus = authRes.status;
+            } catch (retryErr) {
+              if (parentSignal?.aborted) throw retryErr;
+            }
           }
         }
-        const timer = controller ? setTimeout(() => controller.abort(), 20_000) : null;
-        let res;
-        try {
-          res = await fetch(img.url, {
-            method: "GET",
-            credentials: "include",
-            ...(controller ? { signal: controller.signal } : {}),
-          });
-        } finally {
-          if (timer) clearTimeout(timer);
-          if (parentSignal && typeof parentSignal.removeEventListener === "function") {
-            parentSignal.removeEventListener("abort", onParentAbort);
+        if (!res.ok && (res.status === 401 || res.status === 403) && !parentSignal?.aborted) {
+          try {
+            const omitRes = await fetchCandidate(img.url, "omit");
+            res = omitRes;
+            lastStatus = omitRes.status;
+          } catch (omitErr) {
+            if (parentSignal?.aborted) throw omitErr;
           }
         }
         if (!res.ok) {
-          return { url: img.url, alt: img.alt, width: 0, height: 0, extractionError: `HTTP ${res.status}` };
+          return {
+            url: img.url,
+            alt: img.alt,
+            width: 0,
+            height: 0,
+            extractionError: `HTTP ${lastStatus || res.status}`,
+          };
         }
         const buf = new Uint8Array(await res.arrayBuffer());
         if (buf.byteLength === 0 || buf.byteLength > 8 * 1024 * 1024) {
@@ -1915,7 +2122,7 @@ function parseStreamGenerateFrames(raw, state = createStreamParseState()) {
   return finalizeStreamParseState(state);
 }
 
-async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, onChunkProgress, state = createStreamParseState()) {
+async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, onChunkProgress, state = createStreamParseState(), authUser = undefined) {
   if (!res.body || typeof res.body.getReader !== "function") {
     const rawBody = await res.text();
     return parseStreamGenerateFrames(rawBody, state);
@@ -1940,6 +2147,7 @@ async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs,
       thoughtChars: state.bestThoughts.length,
       elapsedMs: now - startedAt,
       ...(cleanCid ? { cid: cleanCid } : {}),
+      ...(authUser !== undefined ? { authUser: String(authUser) } : {}),
     };
   };
   const armIdle = () => {
@@ -1959,7 +2167,7 @@ async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs,
           const now = Date.now();
           if (now - lastProgressAt >= 18_000) {
             lastProgressAt = now;
-            onChunkProgress(buildProgressPayload(now));
+            onChunkProgress({ ...buildProgressPayload(now), keepalive: true });
           }
         }, 20_000)
       : null;
@@ -2008,16 +2216,29 @@ async function readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs,
   }
 }
 
-async function batchExecute(authSlot, rpcs) {
+async function batchExecute(authSlot, rpcs, parentSignal = null) {
   const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
   const rpcIds = Array.from(new Set(rpcs.map((r) => r.rpcid))).join(",");
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (parentSignal?.aborted) {
+      throw parentSignal.reason || new Error("BATCH_ABORTED");
+    }
     const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+    if (parentSignal?.aborted) {
+      throw parentSignal.reason || new Error("BATCH_ABORTED");
+    }
     const reqId = nextFastReqId();
     const url = `${base}/_/BardChatUi/data/batchexecute?rpcids=${encodeURIComponent(rpcIds)}&source-path=%2Fapp&bl=${encodeURIComponent(tokens.bl)}&hl=en&_reqid=${reqId}&rt=c`;
     const envelope = [rpcs.map((r) => [r.rpcid, r.payload, null, r.identifier || "generic"])];
     const form = new URLSearchParams({ "f.req": JSON.stringify(envelope), at: tokens.xsrf });
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const onParentAbort = () => controller?.abort(parentSignal?.reason);
+    if (parentSignal) {
+      if (parentSignal.aborted) onParentAbort();
+      else if (typeof parentSignal.addEventListener === "function") {
+        parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
     const timer = controller ? setTimeout(() => controller.abort(), 15_000) : null;
     let res;
     let text = "";
@@ -2049,6 +2270,9 @@ async function batchExecute(authSlot, rpcs) {
       text = await res.text();
     } finally {
       if (timer) clearTimeout(timer);
+      if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+        parentSignal.removeEventListener("abort", onParentAbort);
+      }
     }
     if (res.status === 400 && attempt === 0) {
       invalidateAppTokenCache(authSlot);
@@ -2111,14 +2335,8 @@ async function resolveEffectiveAuthSlot(params = {}) {
   return /^\d+$/.test(rawSlot) ? Number.parseInt(rawSlot, 10) : 0;
 }
 
-async function fastListModels(params = {}) {
-  const authSlot = await resolveEffectiveAuthSlot(params);
+function parseAndCacheFastModels(authSlot, parts) {
   const key = String(authSlot);
-  const cached = dynamicModelCache.get(key);
-  if (!params.forceRefresh && cached && Date.now() - cached.at < DYNAMIC_MODEL_TTL_MS) {
-    return cached.result;
-  }
-  const parts = await batchExecute(authSlot, [{ rpcid: "otAQ7b", payload: "[]" }]);
   const body = parts.find((p) => p.rpcid === "otAQ7b")?.body;
   const rawModels = Array.isArray(body?.[15]) ? body[15] : [];
   const models = [];
@@ -2136,10 +2354,15 @@ async function fastListModels(params = {}) {
     // Track per-slot model hex IDs (avoid cross-account contamination)
     if (/^[0-9a-f]{16}$/.test(hexId)) {
       const hay = `${label} ${displayName} ${description}`.toLowerCase();
-      if (hay.includes("carbon") || hay.includes("code & complex")) hexByTier.carbon = hexId;
-      else if (hay.includes("neon") || hay.includes("deeper analysis")) hexByTier.neon = hexId;
-      else if (hay.includes("hydrogen") || hay.includes("everyday help")) hexByTier.hydrogen = hexId;
-      else if (hay.includes("flash-lite") || hay.includes("flash lite")) hexByTier.flashLite = hexId;
+      if (hay.includes("carbon") || hay.includes("argon") || hay.includes("code & complex")) {
+        hexByTier.carbon = hexId;
+      } else if (hay.includes("neon") || hay.includes("deeper analysis")) {
+        hexByTier.neon = hexId;
+      } else if (hay.includes("hydrogen") || hay.includes("everyday help")) {
+        hexByTier.hydrogen = hexId;
+      } else if (hay.includes("flash-lite") || hay.includes("flash lite")) {
+        hexByTier.flashLite = hexId;
+      }
     }
     models.push({
       label,
@@ -2154,6 +2377,121 @@ async function fastListModels(params = {}) {
   const result = { currentModel: null, models };
   dynamicModelCache.set(key, { at: Date.now(), result, hexByTier });
   return result;
+}
+
+function fetchSlotModelsSingleFlight(authSlot, forceRefresh = false, callerSignal = null) {
+  const key = String(authSlot);
+  if (forceRefresh) {
+    return batchExecute(authSlot, [{ rpcid: "otAQ7b", payload: "[]" }], callerSignal).then((parts) =>
+      parseAndCacheFastModels(authSlot, parts),
+    );
+  }
+  let shared = inFlightModelFetches.get(key);
+  if (!shared) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    shared = {
+      waiters: 0,
+      controller,
+      promise: null,
+    };
+    shared.promise = batchExecute(
+      authSlot,
+      [{ rpcid: "otAQ7b", payload: "[]" }],
+      controller?.signal ?? null,
+    )
+      .then((parts) => parseAndCacheFastModels(authSlot, parts))
+      .finally(() => {
+        if (inFlightModelFetches.get(key) === shared) {
+          inFlightModelFetches.delete(key);
+        }
+      });
+    inFlightModelFetches.set(key, shared);
+  }
+  shared.waiters += 1;
+  let released = false;
+  const releaseWaiter = (aborted) => {
+    if (released) return;
+    released = true;
+    shared.waiters = Math.max(0, shared.waiters - 1);
+    if (aborted && shared.waiters === 0 && inFlightModelFetches.get(key) === shared) {
+      inFlightModelFetches.delete(key);
+      shared.controller?.abort();
+    }
+  };
+  if (!callerSignal) {
+    return shared.promise.finally(() => releaseWaiter(false));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      releaseWaiter(true);
+      reject(callerSignal.reason || new Error("FAST_CANCELLED"));
+    };
+    if (callerSignal.aborted) {
+      onAbort();
+      return;
+    }
+    if (typeof callerSignal.addEventListener === "function") {
+      callerSignal.addEventListener("abort", onAbort, { once: true });
+    }
+    shared.promise.then(
+      (res) => {
+        if (typeof callerSignal.removeEventListener === "function") {
+          callerSignal.removeEventListener("abort", onAbort);
+        }
+        releaseWaiter(false);
+        resolve(res);
+      },
+      (err) => {
+        if (typeof callerSignal.removeEventListener === "function") {
+          callerSignal.removeEventListener("abort", onAbort);
+        }
+        releaseWaiter(false);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function fastListModels(params = {}) {
+  const authSlot = await resolveEffectiveAuthSlot(params);
+  const key = String(authSlot);
+  const cached = dynamicModelCache.get(key);
+  if (!params.forceRefresh && cached && Date.now() - cached.at < DYNAMIC_MODEL_TTL_MS) {
+    return cached.result;
+  }
+  return fetchSlotModelsSingleFlight(authSlot, Boolean(params.forceRefresh), null);
+}
+
+async function warmDynamicModelCache(authSlot, timeoutMs = 3_000, parentSignal = null) {
+  const key = String(authSlot);
+  const cached = dynamicModelCache.get(key);
+  if (cached && Date.now() - cached.at < DYNAMIC_MODEL_TTL_MS) {
+    return cached;
+  }
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+  });
+  try {
+    await Promise.race([
+      fetchSlotModelsSingleFlight(authSlot, false, parentSignal).catch(() => null),
+      timeoutPromise,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return dynamicModelCache.get(key) || null;
+}
+
+function inferPaidFromModelCache(authSlot) {
+  const entry = dynamicModelCache.get(String(authSlot));
+  if (!entry) return false;
+  if (entry.hexByTier?.carbon || entry.hexByTier?.neon) return true;
+  const models = entry.result?.models;
+  if (!Array.isArray(models)) return false;
+  return models.some(
+    (m) => !m?.disabled && classifyModelTierRank(`${m?.label || ""} ${m?.description || ""}`) >= 2,
+  );
 }
 
 async function fastListGems(params = {}) {
@@ -2667,6 +3005,7 @@ async function fastDeleteConversations({ conversationIds, authUser } = {}) {
     .map(normalizeConversationId).filter(Boolean))];
   const deleted = [];
   const failed = [];
+  const notFound = [];
   if (ids.length === 0) return { deleted, failed };
 
   const authSlot = await resolveEffectiveAuthSlot({ authUser });
@@ -2691,8 +3030,11 @@ async function fastDeleteConversations({ conversationIds, authUser } = {}) {
     const isNotFound =
       errorCode === 5 ||
       Boolean(error && /already[ _-]deleted|not[ _-]found/i.test(error));
-    if ((success && !error) || isNotFound) {
+    if (success && !error) {
       deleted.push(id);
+    } else if (isNotFound) {
+      deleted.push(id);
+      notFound.push(id);
     } else {
       failed.push({ id, error: error || "No matching GzXR5e response." });
     }
@@ -2704,7 +3046,7 @@ async function fastDeleteConversations({ conversationIds, authUser } = {}) {
   for (let i = 0; i < ids.length; i += CONCURRENCY) {
     await Promise.all(ids.slice(i, i + CONCURRENCY).map(deleteOne));
   }
-  return { deleted, failed };
+  return { deleted, failed, ...(notFound.length > 0 ? { notFound } : {}) };
 }
 
 async function fastGetArtifact(params = {}) {
@@ -2903,7 +3245,7 @@ async function fastGetConversation(params = {}) {
   };
 }
 
-async function fastGenerate(params = {}, emitProgress = null) {
+async function fastGenerate(params = {}, emitProgress = null, rpcController = null) {
   const prompt = typeof params.prompt === "string" ? params.prompt : "";
   if (!prompt.trim()) throw new Error("Prompt must be non-empty.");
   const authSlot = await resolveEffectiveAuthSlot(params);
@@ -2925,15 +3267,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
         ? "Neon"
         : "Carbon"
       : params.model;
-  const cachedSlotModels = dynamicModelCache.get(String(authSlot));
-  const mc = resolveFastModelConfig(effectiveModel, cachedSlotModels?.hexByTier ?? null);
-  const defaultTimeoutMs =
-    feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : 180_000;
-  const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
-  // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
-  const hardTimeoutMs = timeoutMs;
   const startedAt = Date.now();
-  const deadline = startedAt + hardTimeoutMs;
   const gemId = typeof params.gemId === "string" && params.gemId.trim() ? params.gemId.trim() : null;
   const notebookAttachments = Array.isArray(params.notebookIds)
     ? params.notebookIds
@@ -2942,9 +3276,8 @@ async function fastGenerate(params = {}, emitProgress = null) {
     : [];
   const base = authSlot > 0 ? `https://gemini.google.com/u/${authSlot}` : "https://gemini.google.com";
   const jobKey = typeof params.jobId === "string" && params.jobId.trim() ? params.jobId.trim() : null;
-  const jobController = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const jobEntry = jobKey && jobController ? { controller: jobController, cancelled: false } : null;
-  if (jobKey && jobEntry) activeFastControllers.set(jobKey, jobEntry);
+  const jobController = rpcController ?? (typeof AbortController !== "undefined" ? new AbortController() : null);
+  if (jobKey && jobController) activeFastControllers.set(jobKey, jobController);
 
   const isFollowUp = Boolean(!temporary && params.conversationId && params.responseId && params.choiceId);
   const normFollowUpCid = isFollowUp ? toWireConversationId(params.conversationId) : "";
@@ -2961,7 +3294,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
   let activeCid = normalizeConversationId(params.conversationId) || null;
   const abortableSleep = (ms) =>
     new Promise((resolve) => {
-      if (jobEntry?.cancelled || jobController?.signal?.aborted) {
+      if (jobController?.signal.aborted) {
         resolve();
         return;
       }
@@ -2978,11 +3311,28 @@ async function fastGenerate(params = {}, emitProgress = null) {
 
   try {
     if (isFollowUp && !normFollowUpCid) throw new Error("CURSOR_STALE: Invalid conversation ID.");
+    if (jobController?.signal.aborted) {
+      throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+    }
+    const cachedSlotModels = await warmDynamicModelCache(
+      authSlot,
+      3_000,
+      jobController?.signal ?? null,
+    );
+    if (jobController?.signal.aborted) {
+      throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+    }
+    const mc = resolveFastModelConfig(effectiveModel, cachedSlotModels?.hexByTier ?? null);
+    const defaultTimeoutMs =
+      feature === "deep_research" ? 600_000 : mc.mode === 8 ? 420_000 : 180_000;
+    const timeoutMs = Math.min(900_000, Math.max(10_000, Number(params.timeoutMs) || defaultTimeoutMs));
+    // Honor caller's exact timeoutMs (never silently inflate 180s to 360s).
+    const hardTimeoutMs = timeoutMs;
+    const deadline = startedAt + hardTimeoutMs;
 
     const rawFiles = Array.isArray(params.files) ? params.files : [];
     let uploadedAttachments = [];
     if (rawFiles.length > 0) {
-      emitProgress?.({ stage: "uploading", elapsedMs: 0 });
       const uploadController = typeof AbortController !== "undefined" ? new AbortController() : null;
       const onJobAbort = () => uploadController?.abort();
       if (jobController?.signal) {
@@ -2992,21 +3342,30 @@ async function fastGenerate(params = {}, emitProgress = null) {
         }
       }
       try {
-        uploadedAttachments = await Promise.all(
-          rawFiles.map((f) =>
-            uploadFastAttachment(
+        const results = new Array(rawFiles.length);
+        let nextIdx = 0;
+        const workerCount = Math.min(FAST_UPLOAD_CONCURRENCY, rawFiles.length);
+        const runWorker = async () => {
+          while (nextIdx < rawFiles.length) {
+            if (jobController?.signal.aborted) return;
+            const idx = nextIdx++;
+            const uploaded = await uploadFastAttachment(
               authSlot,
-              f,
-              Math.min(60_000, Math.max(5_000, deadline - Date.now())),
+              rawFiles[idx],
+              Math.max(5_000, deadline - Date.now()),
               uploadController?.signal ?? null,
-            ).catch((err) => {
-              uploadController?.abort(err instanceof Error ? err : new Error(String(err)));
-              throw err;
-            }),
-          ),
-        );
+            );
+            results[idx] = uploaded;
+            emitProgress?.({ stage: "uploading", elapsedMs: Date.now() - startedAt });
+          }
+        };
+        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+        if (jobController?.signal.aborted) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled during attachment upload.");
+        }
+        uploadedAttachments = results;
       } catch (err) {
-        if (jobEntry?.cancelled) {
+        if (jobController?.signal.aborted) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled during attachment upload.");
         }
         throw err;
@@ -3038,7 +3397,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
           new Promise((r) => setTimeout(() => r(null), 2_500)),
           ...(abortWarm ? [abortWarm] : []),
         ]);
-        if (jobEntry?.cancelled) {
+        if (jobController?.signal.aborted) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
         }
         tier = warmed?.subscriptionTier ?? usageCache.get(String(authSlot))?.snapshot?.subscriptionTier;
@@ -3047,7 +3406,9 @@ async function fastGenerate(params = {}, emitProgress = null) {
     const isPaid = Boolean(
       mc.mode === 8 ||
         mc.mode === 3 ||
-        (tier && !/FREE|TIER1|UNSPECIFIED/i.test(String(tier))),
+        (tier
+          ? !/FREE|TIER0|TIER1|UNSPECIFIED/i.test(String(tier))
+          : inferPaidFromModelCache(authSlot)),
     );
 
     const runStreamTurn = async ({
@@ -3059,11 +3420,14 @@ async function fastGenerate(params = {}, emitProgress = null) {
       turnIdleTimeoutCapMs = 120_000,
     }) => {
       for (let attempt = 0; attempt < 2; attempt++) {
-        if (jobEntry?.cancelled) {
+        if (jobController?.signal.aborted) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
         }
         const remainingHardMs = Math.max(5_000, deadline - Date.now());
         const tokens = await fetchAppBootstrapTokens(authSlot, attempt > 0);
+        if (jobController?.signal.aborted) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+        }
         const reqUUID = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
         const hdrUUID = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}-h`;
         const inner = new Array(FAST_INNER_SLOTS).fill(null);
@@ -3103,7 +3467,12 @@ async function fastGenerate(params = {}, emitProgress = null) {
         inner[27] = 1;
         inner[30] = [4];
         inner[41] = [1];
-        if (temporary && !turnFollowUp && (turnFiles.length === 0 || !deferTemporaryDelete)) {
+        if (
+          temporary &&
+          feature !== "create_image" &&
+          !turnFollowUp &&
+          (turnFiles.length === 0 || !deferTemporaryDelete)
+        ) {
           inner[45] = 1;
         }
         inner[53] = 0;
@@ -3193,7 +3562,11 @@ async function fastGenerate(params = {}, emitProgress = null) {
         let waitingHeartbeat =
           emitProgress && typeof setInterval === "function"
             ? setInterval(() => {
-                emitProgress({ stage: "requesting", elapsedMs: Date.now() - startedAt });
+                emitProgress({
+                  stage: "requesting",
+                  elapsedMs: Date.now() - startedAt,
+                  keepalive: true,
+                });
               }, 20_000)
             : null;
         let res;
@@ -3243,9 +3616,9 @@ async function fastGenerate(params = {}, emitProgress = null) {
             }
             throw new Error("QUOTA_LIMITED: StreamGenerate returned HTTP 429 (rate limited).");
           }
-          parsed = await readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, emitProgress, streamState);
+          parsed = await readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, emitProgress, streamState, String(authSlot));
         } catch (err) {
-          if (jobEntry?.cancelled) {
+          if (jobController?.signal.aborted) {
             throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
           }
           const abortReason = controller?.signal?.reason;
@@ -3397,7 +3770,7 @@ async function fastGenerate(params = {}, emitProgress = null) {
     ) {
       let pollIter = 0;
       while (Date.now() + 3_000 < deadline) {
-        if (jobEntry?.cancelled) {
+        if (jobController?.signal.aborted) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled during Remy subagent polling.");
         }
         let conv = null;
@@ -3534,12 +3907,13 @@ async function fastGenerate(params = {}, emitProgress = null) {
           ));
 
       if (looksIncompleteDr && drCid) {
+        let drCompleted = false;
         let trackedArtifactId = findDrArtifact(parsed.artifacts)?.artifactId || null;
         let pollIter = 0;
         let lastObservedArtLen = 0;
         let stableReportPolls = 0;
         while (Date.now() < deadline) {
-          if (jobEntry?.cancelled) {
+          if (jobController?.signal.aborted) {
             throw new Error("FAST_CANCELLED: Fast generation cancelled during Deep Research polling.");
           }
           emitProgress?.({
@@ -3547,11 +3921,12 @@ async function fastGenerate(params = {}, emitProgress = null) {
             textChars: lastObservedArtLen,
             elapsedMs: Date.now() - startedAt,
           });
-          await abortableSleep(pollIter < 4 ? 4_000 : 6_000);
+          await abortableSleep(Math.min(pollIter < 4 ? 4_000 : 6_000, deadline - Date.now()));
           pollIter += 1;
-          if (jobEntry?.cancelled) {
+          if (jobController?.signal.aborted) {
             throw new Error("FAST_CANCELLED: Fast generation cancelled during Deep Research polling.");
           }
+          if (Date.now() >= deadline) break;
 
           // Primary zero-tab check: direct vCj0tc GetArtifactVersion when artifactId is known
           if (trackedArtifactId) {
@@ -3570,7 +3945,10 @@ async function fastGenerate(params = {}, emitProgress = null) {
                 );
                 if (artText.length === lastObservedArtLen) {
                   stableReportPolls += 1;
-                  if (stableReportPolls >= 2) break;
+                  if (stableReportPolls >= 2) {
+                    drCompleted = true;
+                    break;
+                  }
                 } else {
                   lastObservedArtLen = artText.length;
                   stableReportPolls = 1;
@@ -3613,7 +3991,10 @@ async function fastGenerate(params = {}, emitProgress = null) {
               if (latestTurn.rcid) parsed.rcid = latestTurn.rcid;
               if (artText.length === lastObservedArtLen) {
                 stableReportPolls += 1;
-                if (stableReportPolls >= 2) break;
+                if (stableReportPolls >= 2) {
+                  drCompleted = true;
+                  break;
+                }
               } else {
                 lastObservedArtLen = artText.length;
                 stableReportPolls = 1;
@@ -3626,9 +4007,19 @@ async function fastGenerate(params = {}, emitProgress = null) {
             ) {
               parsed.text = latestTurn.assistantMarkdown;
               parsed.sources = mergeUniqueSources(parsed.sources, latestTurn.sources);
+              drCompleted = true;
               break;
             }
           }
+        }
+        if (jobController?.signal.aborted) {
+          throw new Error("FAST_CANCELLED: Fast generation cancelled during Deep Research polling.");
+        }
+        if (!drCompleted) {
+          const reason = `FAST_TIMEOUT: Deep Research did not finish within ${timeoutMs}ms.`;
+          if (lastObservedArtLen <= 100) throw new Error(reason);
+          parsed.partial = true;
+          parsed.partialTimeoutReason = reason;
         }
       }
     }
@@ -3644,13 +4035,20 @@ async function fastGenerate(params = {}, emitProgress = null) {
 
     const images =
       params.fetchImages && parsed.generatedImages.length > 0
-        ? await fetchGeneratedImagesZeroTab(parsed.generatedImages, jobController?.signal ?? null)
+        ? await fetchGeneratedImagesZeroTab(
+            parsed.generatedImages,
+            jobController?.signal ?? null,
+            authSlot,
+          )
         : parsed.generatedImages.map((img) => ({
             url: img.url,
             alt: img.alt || undefined,
             width: 0,
             height: 0,
           }));
+    if (jobController?.signal.aborted) {
+      throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
+    }
 
     const reportedModel = parsed.reportedModel || mc.requestedLabel;
     const modelDowngraded = detectModelDowngrade(mc, parsed.reportedModel);
@@ -3699,13 +4097,13 @@ async function fastGenerate(params = {}, emitProgress = null) {
     }
     throw err;
   } finally {
-    if (jobKey && activeFastControllers.get(jobKey) === jobEntry) {
+    if (jobKey && activeFastControllers.get(jobKey) === jobController) {
       activeFastControllers.delete(jobKey);
     }
   }
 }
 
-async function handleRpcMethod(method, params, emitProgress = null) {
+async function handleRpcMethod(method, params, emitProgress = null, rpcController = null) {
   const skipIdleTouch =
     method === "close_managed_tab" ||
     method === "get_usage" ||
@@ -3724,19 +4122,40 @@ async function handleRpcMethod(method, params, emitProgress = null) {
     if (slot !== "default") slotLastActivityMs.set(slot, now);
     await recordRpcActivity(now);
   }
+  let touchBeforeDomFallback = false;
   try {
-    return await dispatchRpcMethod(method, params, emitProgress);
+    const out = await dispatchRpcMethod(method, params, emitProgress, rpcController);
+    if (
+      method === "fast_generate" &&
+      (params?.fetchImages || params?.feature === "create_image") &&
+      (!Array.isArray(out?.images) || out.images.length === 0)
+    ) {
+      touchBeforeDomFallback = true;
+    }
+    return out;
+  } catch (err) {
+    if (method === "fast_generate") {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        !msg.includes("FAST_CANCELLED:") &&
+        !msg.includes("QUOTA_LIMITED:") &&
+        !msg.includes("NEEDS_LOGIN:")
+      ) {
+        touchBeforeDomFallback = true;
+      }
+    }
+    throw err;
   } finally {
-    inFlightRpcCount -= 1;
-    if (!skipIdleTouch) {
+    if (!skipIdleTouch || touchBeforeDomFallback) {
       const now = Date.now();
       if (slot !== "default") slotLastActivityMs.set(slot, now);
       await recordRpcActivity(now);
     }
+    inFlightRpcCount -= 1;
   }
 }
 
-async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
+async function dispatchRpcMethod(method, params = {}, emitProgress = null, rpcController = null) {
   const tabSlot = normalizeTabSlot(params.tabSlot);
   switch (method) {
     case "ensure_ready": {
@@ -3749,7 +4168,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
         tabSlot,
       });
       if (isErrorPageUrl(tab.url || "") && params.forceReload) {
-        tab = await resetManagedTab(tabSlot);
+        tab = await resetManagedTab(tabSlot, params.authUser);
       }
       if (isErrorPageUrl(tab.url || "")) {
         throw new Error(`FRONTEND_NOT_LOADED: Gemini page failed to load in Chrome (${tab.url}).`);
@@ -3758,7 +4177,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
     }
 
     case "reset_managed_tab": {
-      const tab = await resetManagedTab(tabSlot);
+      const tab = await resetManagedTab(tabSlot, params.authUser);
       return { tabId: tab.id, url: tab.url || "" };
     }
 
@@ -3771,7 +4190,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
     }
 
     case "fast_generate": {
-      return fastGenerate(params, emitProgress);
+      return fastGenerate(params, emitProgress, rpcController);
     }
 
     case "fast_delete_conversations": {
@@ -3815,7 +4234,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
     }
 
     case "diag_dom": {
-      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot, authUser: params.authUser });
       const [probe] = await withBoundedTimeout(
         chrome.scripting.executeScript({
           target: { tabId: tab.id },
@@ -3851,14 +4270,17 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
       return inspectManagedTab(true, tabSlot);
 
     case "start_new_chat": {
-      if (tabSlot === "default") sessionAuthUser = params.authUser;
+      const { authUser } = params;
+      if (tabSlot === "default" && authUser !== undefined) sessionAuthUser = authUser;
       const tab = await ensureManagedTab({
         navigateIfNeeded: true,
         bringToFront: false,
-        authUser: params.authUser,
+        authUser,
         tabSlot,
       });
-      const appUrl = buildAppBaseUrl(params.authUser ?? sessionAuthUser ?? (await getSettings()).authUser);
+      const slotAuth = tabSlot === "default" ? sessionAuthUser : slotAuthUsers.get(tabSlot);
+      const effectiveAuthUser = authUser ?? slotAuth ?? (await getSettings()).authUser;
+      const appUrl = buildAppBaseUrl(effectiveAuthUser);
       const request = {
         action: "start_new_chat",
         temporary: Boolean(params.temporary),
@@ -3937,8 +4359,12 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
     }
 
     case "upload_files": {
-      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
-      await ensureManagedScripts(tab).catch(() => {});
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot, authUser: params.authUser });
+      const offOrigin = classifyOffOriginUrl(tab.pendingUrl || tab.url || "");
+      if (offOrigin) {
+        return { gateSnapshot: offOrigin };
+      }
+      await ensureManagedScripts(tab);
       await withBoundedTimeout(
         chrome.scripting.executeScript({
           target: { tabId: tab.id },
@@ -3950,7 +4376,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
         }),
         7000,
         "executeScript(stageUploadFiles)",
-      ).catch(() => {});
+      );
       const res = await sendToContentScript(tab, { action: method, ...params });
       if (res.__offOriginGate) {
         return { gateSnapshot: res.__offOriginGate };
@@ -3968,7 +4394,7 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null) {
     case "probe_stream":
     case "extract_raw_turn":
     case "extract_raw_conversation": {
-      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot });
+      const tab = await ensureManagedTab({ navigateIfNeeded: true, bringToFront: false, tabSlot, authUser: params.authUser });
       const res = await sendToContentScript(tab, { action: method, ...params });
       if (res.__offOriginGate) {
         return { gateSnapshot: res.__offOriginGate };
@@ -4009,9 +4435,14 @@ function scheduleReconnect() {
   }, baseDelay + jitter);
 }
 
+function abortSocketFastJobs(ws) {
+  for (const controller of socketFastControllers.get(ws) ?? []) controller.abort();
+}
+
 function closeSocket() {
   socketAuthenticated = false;
   if (socket) {
+    abortSocketFastJobs(socket);
     try {
       socket.close();
     } catch {
@@ -4021,7 +4452,25 @@ function closeSocket() {
   }
 }
 
-async function connectBridge() {
+function safeWsSend(targetWs, payload) {
+  if (!targetWs || targetWs.readyState !== WebSocket.OPEN) return false;
+  try {
+    targetWs.send(typeof payload === "string" ? payload : JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function connectBridge() {
+  if (connectingPromise) return connectingPromise;
+  connectingPromise = connectBridgeInner().finally(() => {
+    connectingPromise = null;
+  });
+  return connectingPromise;
+}
+
+async function connectBridgeInner() {
   const settings = await getSettings();
   if (!settings.enabled || !settings.token) {
     closeSocket();
@@ -4037,8 +4486,8 @@ async function connectBridge() {
     if (!stuckConnecting && !silentZombie) {
       return;
     }
-    closeSocket();
   }
+  closeSocket();
 
   const wsUrl = `ws://127.0.0.1:${settings.port}/gemini-mcp`;
   let ws;
@@ -4052,6 +4501,8 @@ async function connectBridge() {
   }
 
   socket = ws;
+  const fastControllers = new Set();
+  socketFastControllers.set(ws, fastControllers);
   socketAuthenticated = false;
   socketCreatedAtMs = Date.now();
   lastSocketInboundMs = socketCreatedAtMs;
@@ -4080,14 +4531,13 @@ async function connectBridge() {
         settings.token,
         `client-auth:${pendingServerNonce}:${pendingClientNonce}`,
       );
-      ws.send(
-        JSON.stringify({
-          type: "auth",
-          clientNonce: pendingClientNonce,
-          proof: clientProof,
-          extensionVersion: chrome.runtime.getManifest().version,
-        }),
-      );
+      if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+      safeWsSend(ws, {
+        type: "auth",
+        clientNonce: pendingClientNonce,
+        proof: clientProof,
+        extensionVersion: chrome.runtime.getManifest().version,
+      });
       return;
     }
 
@@ -4097,9 +4547,14 @@ async function connectBridge() {
         settings.token,
         `server-auth:${pendingServerNonce}:${pendingClientNonce}`,
       );
+      if (socket !== ws || ws.readyState !== WebSocket.OPEN) return;
       if (!timingSafeHexEqual(msg.proof, expectedServerProof)) {
         lastConnectionError = "Server HMAC verification failed";
-        ws.close(4003, "Invalid server proof");
+        try {
+          ws.close(4003, "Invalid server proof");
+        } catch {
+          // ignore
+        }
         return;
       }
       socketAuthenticated = true;
@@ -4115,49 +4570,68 @@ async function connectBridge() {
 
     // Keepalive ping/pong (resets Chrome 116+ MV3 Service Worker idle timer)
     if (msg.type === "ping") {
-      ws.send(JSON.stringify({ type: "pong", ts: msg.ts ?? Date.now() }));
+      safeWsSend(ws, { type: "pong", ts: msg.ts ?? Date.now() });
       return;
     }
 
     // RPC request from Node MCP server
     if (msg.type === "rpc" && typeof msg.id === "string" && typeof msg.method === "string") {
+      const rpcController = msg.method === "fast_generate" ? new AbortController() : null;
+      if (rpcController) fastControllers.add(rpcController);
       const emitProgress = (progress) => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "rpc_progress", id: msg.id, progress }));
-        }
+        safeWsSend(ws, { type: "rpc_progress", id: msg.id, progress });
       };
       try {
-        const result = await handleRpcMethod(msg.method, msg.params || {}, emitProgress);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "rpc_result", id: msg.id, ok: true, result }));
-        } else if (
+        const result = await handleRpcMethod(msg.method, msg.params || {}, emitProgress, rpcController);
+        const sent = safeWsSend(ws, { type: "rpc_result", id: msg.id, ok: true, result });
+        if (
+          !sent &&
           msg.method === "fast_generate" &&
           result &&
           typeof result === "object" &&
           result.remoteConversationId &&
-          (msg.params?.temporary !== false || msg.params?.deferTemporaryDelete)
+          (result.temporaryActive || msg.params?.deferTemporaryDelete)
         ) {
-          void fastDeleteConversations({
+          const orphanPayload = {
             conversationIds: [result.remoteConversationId],
             authUser: result.authUser ?? msg.params?.authUser,
-          }).catch(() => {});
+          };
+          void fastDeleteConversations(orphanPayload).catch(() => {});
+          if (typeof setTimeout === "function") {
+            setTimeout(() => {
+              void fastDeleteConversations(orphanPayload).catch(() => {});
+            }, 10_000);
+          }
         }
       } catch (err) {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(
-            JSON.stringify({
-              type: "rpc_result",
-              id: msg.id,
-              ok: false,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
+        const error = err instanceof Error ? err.message : String(err);
+        const sent = safeWsSend(ws, {
+          type: "rpc_result",
+          id: msg.id,
+          ok: false,
+          error,
+        });
+        if (!sent && rpcController) {
+          const conversationIds = Array.from(error.matchAll(/\[MCP_ORPHAN_CID:([a-zA-Z0-9_-]+)\]/g), (match) => match[1]);
+          if (conversationIds.length > 0) {
+            const authUser = error.match(/\[MCP_ORPHAN_AUTH_USER:(\d+)\]/)?.[1] ?? msg.params?.authUser;
+            const orphanPayload = { conversationIds, authUser };
+            void fastDeleteConversations(orphanPayload).catch(() => {});
+            if (typeof setTimeout === "function") {
+              setTimeout(() => {
+                void fastDeleteConversations(orphanPayload).catch(() => {});
+              }, 10_000);
+            }
+          }
         }
+      } finally {
+        if (rpcController) fastControllers.delete(rpcController);
       }
     }
   });
 
   ws.addEventListener("close", (ev) => {
+    abortSocketFastJobs(ws);
     if (socket !== ws) return;
     socket = null;
     socketAuthenticated = false;

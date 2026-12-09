@@ -1,0 +1,32 @@
+{
+  "ok": true,
+  "topic": "MCP 协议 2025-2026 演进（Streamable HTTP / 原生异步 Tasks / Progress / Sampling）与 gemini-app-mcp v3.0 零标签页桥接架构升级路线",
+  "depth": "fast",
+  "mode": "standard",
+  "roundsExecuted": 3,
+  "hadDisputes": true,
+  "slots": {
+    "field": "1",
+    "architect": "1"
+  },
+  "indexHitsCount": 4,
+  "sufficiency": {
+    "verdict": "PASS",
+    "evidenceHits": 31,
+    "urlHits": 25,
+    "numHits": 14,
+    "hasNonConsensus": true,
+    "hasRejections": true,
+    "hasBoundaries": true,
+    "unresolvedDisputes": 1,
+    "gaps": []
+  },
+  "visualCheck": {
+    "verdict": "PASS",
+    "hardFailures": []
+  },
+  "outDir": "E:\\Project\\gemini-app-mcp\\docs\\research\\2026-12-07-mcp-2026-v3-roadmap",
+  "reportHtmlPath": "E:\\Project\\gemini-app-mcp\\docs\\research\\2026-12-07-mcp-2026-v3-roadmap\\report.html",
+  "finalBriefPath": "E:\\Project\\gemini-app-mcp\\docs\\research\\2026-12-07-mcp-2026-v3-roadmap\\final-brief.md",
+  "finalBriefPreview": "<!--\n- Model: 4 Carbon\n-->\n\n---\n\n## 1. 一锤定音\n\n1. **底座不折腾**：[MCP 2026-07-28 正式版](https://blog.modelcontextprotocol.io/posts/2026-07-28/)已废除 `initialize` 握手、`Mcp-Session-Id` 会话与 `GET` 推送流，`gemini-app-mcp` v2.11+ 的 per-request 无状态设计恰是终局底座，v3.0 严禁回退会话池或引入本地 SQLite。\n2. **长任务换轨道**：主流宿主 `notifications/progress` 续命普遍失效，叠加 Chrome MV3 Service Worker（SW）5 分钟强杀硬顶（[Chromium #40733525](https://issues.chromium.org/40733525)），必须放弃“靠 `progress` 硬撑同步长流”，转向“45s 软超时切 HMAC 自包含云端句柄 + `SEP-2663 Tasks` 与 `wait=false` 同构双栈”。\n3. **字节管道全闭环**：借浏览器原生活跃态规避 Chromium DBSC 短效 Cookie 失效与刷新互踢（[HanaokaYuzu/Gemini-API](https://github.com/HanaokaYuzu/Gemini-API)），由 SW 直传附件、直拉 `lh3` 原图，仅在下载 Veo 视频时瞬时拉起 `chrome.offscreen` 破除 `OSID` 403 墙并落盘。\n\n## 2. 硬核对比\n\n| 方案流派 | 认证与桥接拓扑 | 长耗时 (>60s) 机制 | 媒体与附件处理 | 野外实测硬伤 |\n| :--- | :--- | :--- | :--- | :--- |\n| **纯逆向 Cookie 代理**（[Gemini-API](https://github.com/HanaokaYuzu/Gemini-API)、[gemini-web-to-api](https://github.com/ntthanh2603/gemini-web-to-api)） | 导出 `__Secure-1PSID*` 直调 `StreamGenerate` | 服务端挂长流或内存轮询 | 直下生图与 Veo 视频必吃 HTTP `403` | 受 Chromium DBSC 限制数小时即失效，后台刷 `1PSIDTS` 会把本机浏览器踢登出 |\n| **可见 Tab / CDP 驱动**（[gemini-web-api](https://github.com/FarisHijazi/gemini-web-api)、[chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp/issues/1921)） | 扩展脚本或 CDP 接管已登录页面 | 同步阻塞或单 Tab 串行排队 | 借可见 Tab 页面代下绕过 `403` | 单 Tab 单并发占前台；多标签枚举易卡死（[#1921](https://github.com/ChromeDevTools/chrome-devtools-mcp/issues/1921)），授权窗易撞 60s 死锁（[#2778](https://github.com/ChromeDevTools/chrome-devtools-mcp/issues/2778)） |\n| **`gemini-app-mcp` v2.11 旧土办法** | MV3 SW + `<25s` 长轮询 + 无状态底座 | 手工 `w"
+}

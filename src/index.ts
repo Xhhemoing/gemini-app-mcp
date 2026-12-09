@@ -30,7 +30,7 @@ async function main(): Promise<void> {
       shuttingDown = true;
       const timeout = setTimeout(() => process.exit(0), 3_000);
       try {
-        handler.dispose?.();
+        await handler.dispose?.();
         await driver.shutdown();
       } finally {
         clearTimeout(timeout);
@@ -77,6 +77,7 @@ async function main(): Promise<void> {
     logger.info(`Shutting down ${SERVER_NAME}`, { reason });
     try {
       jobManager.dispose();
+      await jobManager.flushCleanup();
       await server.close().catch(() => {});
       await driver.shutdown();
     } finally {

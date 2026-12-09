@@ -1,6 +1,8 @@
 const I18N = {
   en: {
     langSwitch: "中文",
+    subtitle: "Local Bridge",
+    drawerSummary: "Connection & Tab Settings",
     checking: "Checking...",
     connected: "Connected",
     actionRequired: "Action Required",
@@ -34,10 +36,12 @@ const I18N = {
     reconnectingMsg: "Reconnecting...",
     resettingTabMsg: "Resetting isolated tab...",
     tabActive: (id, label) => `Isolated tab #${id}: ${label}`,
-    tabNone: "Isolated tab: none (zero-tab RPC active; DOM tab opens only when needed)",
+    tabNone: "Background direct mode active (no extra tab needed)",
   },
   zh: {
     langSwitch: "EN",
+    subtitle: "本地连接桥",
+    drawerSummary: "连接配置与标签页管理",
     checking: "检查中...",
     connected: "已连接",
     actionRequired: "需人工处理",
@@ -71,7 +75,7 @@ const I18N = {
     reconnectingMsg: "正在重连...",
     resettingTabMsg: "正在重置隔离标签页...",
     tabActive: (id, label) => `专属隔离标签页 #${id}：${label}`,
-    tabNone: "专属隔离标签页：未创建（常规调用全程零标签页，仅需时自动创建于折叠组）",
+    tabNone: "后台直连运行中（无需额外标签页）",
   },
 };
 
@@ -192,6 +196,12 @@ document.getElementById("auto-load-btn").addEventListener("click", async () => {
 
 async function refresh() {
   const dict = t();
+  if (!globalThis.chrome?.runtime?.sendMessage) {
+    statusPill.className = "pill ok";
+    statusPill.textContent = dict.standby;
+    tabInfoEl.textContent = dict.tabNone;
+    return;
+  }
   const state = await chrome.runtime.sendMessage({ type: "popup_get_state" });
   if (!state) return;
 

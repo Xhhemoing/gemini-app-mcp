@@ -51,67 +51,80 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   }
 }
 
+interface StoredBridgeConfig {
+  port: number;
+  token: string;
+  authUser: string;
+  authUserPool: string[] | string;
+  createdAt: string;
+  note: string;
+}
+
+async function readBridgeConfig(configPath: string): Promise<Partial<StoredBridgeConfig> | null> {
+  try {
+    const config = JSON.parse(await fs.readFile(configPath, "utf8"));
+    return config && typeof config === "object" && !Array.isArray(config) ? config : {};
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (err instanceof SyntaxError) return {};
+    throw err;
+  }
+}
+
+export async function loadOrCreateBridgeConfig(
+  configPath: string,
+  opts: { port?: number; authUser?: string; authUserPool?: string[] } = {},
+): Promise<{ config: StoredBridgeConfig; configPath: string; created: boolean }> {
+  for (;;) {
+    const existing = await readBridgeConfig(configPath);
+    const token = typeof existing?.token === "string" ? existing.token.trim() : "";
+    const created = token.length < 32;
+    const savedPort = existing?.port;
+    const config: StoredBridgeConfig = {
+      ...existing,
+      port: opts.port ?? (savedPort !== undefined && Number.isInteger(savedPort) &&
+        savedPort >= 1024 && savedPort <= 65535 ? savedPort : 17_321),
+      token: created ? crypto.randomBytes(32).toString("hex") : token,
+      authUser: opts.authUser ?? existing?.authUser ?? "",
+      authUserPool: opts.authUserPool ?? existing?.authUserPool ?? [],
+      createdAt: existing?.createdAt ?? new Date().toISOString(),
+      note: existing?.note ?? "Import this file in the Gemini App MCP Bridge Chrome extension popup.",
+    };
+    const payload = JSON.stringify(config, null, 2);
+    if (JSON.stringify(existing, null, 2) === payload) return { config, configPath, created };
+
+    await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await fs.writeFile(tmpPath, payload + "\n", { encoding: "utf8", mode: 0o600 });
+      if (existing === null) {
+        try {
+          await fs.link(tmpPath, configPath);
+          return { config, configPath, created };
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "EEXIST") continue;
+          if (code !== "EPERM" && code !== "EXDEV" && code !== "ENOTSUP") throw err;
+        }
+      }
+      await fs.rename(tmpPath, configPath);
+      return { config, configPath, created };
+    } finally {
+      await fs.unlink(tmpPath).catch(() => {});
+    }
+  }
+}
+
 export async function loadOrCreateBridgeToken(
   bridgeConfigPath: string,
   explicitToken?: string,
-  port = 17_321,
+  port?: number,
 ): Promise<{ token: string; configPath: string; created: boolean }> {
-  if (explicitToken && explicitToken.trim().length > 0) {
+  if (explicitToken?.trim()) {
     return { token: explicitToken.trim(), configPath: bridgeConfigPath, created: false };
   }
-
-  try {
-    const raw = await fs.readFile(bridgeConfigPath, "utf8");
-    const parsed = JSON.parse(raw) as { token?: string; port?: number };
-    if (typeof parsed.token === "string" && parsed.token.trim().length >= 32) {
-      return { token: parsed.token.trim(), configPath: bridgeConfigPath, created: false };
-    }
-  } catch {
-    // Generate fresh secret below
-  }
-
-  const token = crypto.randomBytes(32).toString("hex");
-  const dir = path.dirname(bridgeConfigPath);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  const payload = JSON.stringify(
-    {
-      port,
-      token,
-      authUser: "",
-      createdAt: new Date().toISOString(),
-      note: "Import this file in the Gemini App MCP Bridge Chrome extension popup.",
-    },
-    null,
-    2,
-  );
-  const tmpPath = `${bridgeConfigPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
-  try {
-    await fs.link(tmpPath, bridgeConfigPath);
-    return { token, configPath: bridgeConfigPath, created: true };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "EEXIST") {
-      try {
-        const existingRaw = await fs.readFile(bridgeConfigPath, "utf8");
-        const existing = JSON.parse(existingRaw) as { token?: string };
-        if (typeof existing.token === "string" && existing.token.trim().length >= 32) {
-          return { token: existing.token.trim(), configPath: bridgeConfigPath, created: false };
-        }
-      } catch {
-        // Corrupt existing file: atomically replace below
-      }
-      await fs.rename(tmpPath, bridgeConfigPath);
-      return { token, configPath: bridgeConfigPath, created: true };
-    }
-    if (code === "EPERM" || code === "EXDEV" || code === "ENOTSUP") {
-      await fs.rename(tmpPath, bridgeConfigPath);
-      return { token, configPath: bridgeConfigPath, created: true };
-    }
-    throw err;
-  } finally {
-    await fs.unlink(tmpPath).catch(() => {});
-  }
+  const { config, configPath, created } = await loadOrCreateBridgeConfig(bridgeConfigPath, { port });
+  return { token: config.token, configPath, created };
 }
 
 export class ExtensionBridgeServer {
@@ -170,18 +183,36 @@ export class ExtensionBridgeServer {
     this.secretToken = tokenInfo.token;
 
     const httpServer = http.createServer((req, res) => {
-      if (handleMcp && req.url === "/mcp") {
+      const urlPath = (req.url || "").split("?")[0];
+      const isMcp = req.url === "/mcp";
+      const isOpenAiModels = urlPath === "/v1/models";
+      const isOpenAiChat = urlPath === "/v1/chat/completions";
+      const isOpenAiImages = urlPath === "/v1/images/generations";
+      const isJobsWait = urlPath === "/v1/jobs/wait";
+      if (handleMcp && (isMcp || isOpenAiModels || isOpenAiChat || isOpenAiImages || isJobsWait)) {
         req.socket?.setNoDelay?.(true);
         if (!this.hasLocalHost(req) || req.headers.origin !== undefined) {
           res.writeHead(403).end();
         } else if (!timingSafeHexEqual(req.headers.authorization || "", `Bearer ${this.secretToken}`)) {
           res.writeHead(401).end();
+        } else if (isMcp) {
+          if (req.method === "POST") {
+            handleMcp(req, res);
+          } else if (req.method === "DELETE") {
+            res.writeHead(204).end();
+          } else {
+            res.writeHead(405, { Allow: "POST, DELETE" }).end();
+          }
+        } else if (isOpenAiModels || isJobsWait) {
+          if (req.method === "GET") {
+            handleMcp(req, res);
+          } else {
+            res.writeHead(405, { Allow: "GET" }).end();
+          }
         } else if (req.method === "POST") {
           handleMcp(req, res);
-        } else if (req.method === "DELETE") {
-          res.writeHead(204).end();
         } else {
-          res.writeHead(405, { Allow: "POST, DELETE" }).end();
+          res.writeHead(405, { Allow: "POST" }).end();
         }
         return;
       }
@@ -363,7 +394,7 @@ export class ExtensionBridgeServer {
           const staleExisting =
             isClosing || (this.lastPongAt > 0 && Date.now() - this.lastPongAt > hbTimeout);
           if (!staleExisting) {
-            ws.close(4009, "Another extension client is already connected");
+            rejectUnauth(4009, "Another extension client is already connected");
             return;
           }
           const staleSock = this.activeSocket;
@@ -440,8 +471,13 @@ export class ExtensionBridgeServer {
       if (msg.type === "rpc_progress" && typeof msg.id === "string") {
         const pending = this.pendingRpcs.get(msg.id);
         if (!pending || pending.generation !== myGeneration) return;
+        const progressObj =
+          msg.progress && typeof msg.progress === "object" && !Array.isArray(msg.progress)
+            ? (msg.progress as Record<string, unknown>)
+            : null;
+        const isKeepalive = progressObj?.keepalive === true;
         const remainingHard = pending.hardDeadlineMs - Date.now();
-        if (remainingHard > 0) {
+        if (!isKeepalive && remainingHard > 0) {
           clearTimeout(pending.timer);
           const nextWait = Math.min(pending.idleTimeoutMs, remainingHard);
           pending.timer = setTimeout(() => {
@@ -452,9 +488,9 @@ export class ExtensionBridgeServer {
             );
           }, nextWait);
         }
-        if (pending.onProgress && msg.progress && typeof msg.progress === "object") {
+        if (pending.onProgress && progressObj) {
           try {
-            pending.onProgress(msg.progress as RpcProgressEvent);
+            pending.onProgress(progressObj as unknown as RpcProgressEvent);
           } catch {
             // ignore listener errors
           }
@@ -573,8 +609,9 @@ export class ExtensionBridgeServer {
     }
 
     const ws = this.activeSocket;
-    const hardTimeoutMs = Math.max(timeoutMs, opts?.hardTimeoutMs ?? timeoutMs);
+    const hardTimeoutMs = opts?.hardTimeoutMs ?? timeoutMs;
     const hardDeadlineMs = Date.now() + hardTimeoutMs;
+    const initialWaitMs = Math.min(timeoutMs, hardTimeoutMs);
     const cancelJobId =
       method === "fast_generate" && typeof params.jobId === "string" ? params.jobId : null;
     const sendBestEffortCancel = () => {
@@ -598,8 +635,8 @@ export class ExtensionBridgeServer {
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id);
         sendBestEffortCancel();
-        reject(new Error(`Extension RPC "${method}" timed out after ${timeoutMs}ms.`));
-      }, timeoutMs);
+        reject(new Error(`Extension RPC "${method}" timed out after ${initialWaitMs}ms.`));
+      }, initialWaitMs);
 
       this.pendingRpcs.set(id, {
         generation,

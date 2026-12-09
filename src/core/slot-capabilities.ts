@@ -5,6 +5,22 @@ const HEALTHY_PROBE_TTL_MS = 5 * 60_000;
 const UNSUPPORTED_PROBE_TTL_MS = 10 * 60_000;
 const DOWNGRADE_COOLDOWN_MS = 30 * 60_000;
 const AUTO_DISCOVERY_SLOTS = ["0", "1", "2"];
+const USAGE_RPC_UNSUPPORTED_RE = /field does not exist|ViewerRpcs|UNIMPLEMENTED|INVALID_ARGUMENT/i;
+
+function isUsageRpcSchemaUnsupportedError(error?: string): boolean {
+  return Boolean(error && USAGE_RPC_UNSUPPORTED_RE.test(error));
+}
+
+function inferMaxRankFromCatalog(models?: ModelOption[]): number | null {
+  if (!models || models.length === 0) return null;
+  let best = -1;
+  for (const m of models) {
+    if (m.disabled) continue;
+    const rank = classifyReportedModelRank(`${m.label} ${m.description ?? ""}`);
+    if (rank > best) best = rank;
+  }
+  return best >= 0 ? best : null;
+}
 
 const MODEL_QUERY_ALIASES: Record<string, string[]> = {
   carbon: ["carbon", "code & complex", "4 carbon"],
@@ -273,6 +289,7 @@ export class SlotCapabilityRouter {
   private readonly capabilities = new Map<string, SlotCapability>();
   private readonly inFlightProbes = new Map<string, Promise<SlotCapability | null>>();
   private cursor = 0;
+  private usageRpcUnsupportedUntil = 0;
 
   constructor(
     private readonly driver: GeminiDriver,
@@ -282,6 +299,7 @@ export class SlotCapabilityRouter {
 
   invalidateAll(): void {
     this.capabilities.clear();
+    this.usageRpcUnsupportedUntil = 0;
   }
 
   getConfiguredCandidates(): string[] {
@@ -323,7 +341,10 @@ export class SlotCapabilityRouter {
     let task!: Promise<SlotCapability | null>;
     task = (async (): Promise<SlotCapability | null> => {
       try {
-        const usage = await this.driver.getUsage!({ authUser, forceRefresh });
+        const skipUsageRpc = !forceRefresh && Date.now() < this.usageRpcUnsupportedUntil;
+        const usage = skipUsageRpc
+          ? { ok: false as const, error: "cached ViewerRpcs unsupported" }
+          : await this.driver.getUsage!({ authUser, forceRefresh });
         const checkedAt = Date.now();
         const prev = this.capabilities.get(authUser);
         const preserveDowngrade =
@@ -332,6 +353,7 @@ export class SlotCapabilityRouter {
             : {};
         const preserveUnsupported = prev?.unsupportedModels ? { unsupportedModels: prev.unsupportedModels } : {};
 
+        let usageRpcUnsupported = skipUsageRpc;
         if (!usage?.ok) {
           if (isNotSignedInError(usage?.error)) {
             const cap: SlotCapability = {
@@ -350,8 +372,13 @@ export class SlotCapabilityRouter {
             this.capabilities.set(authUser, cap);
             return cap;
           }
-          // Transient error (extension disconnected, timeout, etc.) — don't falsely blacklist slot
-          return prev ?? null;
+          if (isUsageRpcSchemaUnsupportedError(usage?.error)) {
+            usageRpcUnsupported = true;
+            this.usageRpcUnsupportedUntil = checkedAt + UNSUPPORTED_PROBE_TTL_MS;
+          } else {
+            // Transient error (extension disconnected, timeout, etc.) — don't falsely blacklist slot
+            return prev ?? null;
+          }
         }
 
         // Also fetch per-account real model catalog zero-tab (otAQ7b) when available
@@ -362,18 +389,48 @@ export class SlotCapabilityRouter {
             if (Array.isArray(lm?.models) && lm.models.length > 0) {
               availableModels = lm.models;
             }
-          } catch {
+          } catch (err) {
+            if (usageRpcUnsupported && isNotSignedInError(err instanceof Error ? err.message : String(err))) {
+              const cap: SlotCapability = {
+                authUser,
+                checkedAt,
+                signedIn: false,
+                subscriptionTier: null,
+                supportsAdvancedModels: false,
+                maxSupportedRank: 0,
+                tierPriority: -1,
+                fiveHourUsed: null,
+                weeklyUsed: null,
+                quotaExhausted: false,
+                reason: err instanceof Error ? err.message : "not signed in",
+              };
+              this.capabilities.set(authUser, cap);
+              return cap;
+            }
             // Non-fatal: retain previous catalog if any, tier & runtime checks still guard
           }
         }
 
-        const tierInfo = classifySubscriptionTier(usage.subscriptionTier);
-        const quota = extractQuotaWindows(usage);
+        const tierInfo = usage?.ok
+          ? classifySubscriptionTier(usage.subscriptionTier)
+          : (() => {
+              const catalogRank = inferMaxRankFromCatalog(availableModels);
+              const maxRank = catalogRank ?? 3;
+              return {
+                maxSupportedRank: maxRank,
+                tierPriority: maxRank >= 3 ? 2 : maxRank >= 2 ? 1 : 0,
+                supportsAdvancedModels: maxRank >= 2,
+                reason: undefined as string | undefined,
+              };
+            })();
+        const quota = usage?.ok
+          ? extractQuotaWindows(usage)
+          : { fiveHourUsed: null, weeklyUsed: null, quotaExhausted: false };
         const cap: SlotCapability = {
           authUser,
           checkedAt,
           signedIn: true,
-          subscriptionTier: usage.subscriptionTier ?? null,
+          subscriptionTier: usage?.ok ? (usage.subscriptionTier ?? null) : null,
           supportsAdvancedModels: tierInfo.supportsAdvancedModels,
           maxSupportedRank: tierInfo.maxSupportedRank,
           tierPriority: tierInfo.tierPriority,

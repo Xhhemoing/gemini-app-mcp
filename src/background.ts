@@ -1,46 +1,56 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { RequestListener } from "node:http";
 import type { ExtensionDriver } from "./drivers/extension-driver.js";
+import { createOpenAiCompatHandler } from "./openai-compat.js";
 import { createGeminiMcpServer, createGeminiMcpState } from "./server.js";
 
-const MAX_POOLED_SERVERS = 6;
-
-export function createBackgroundMcpHandler(driver: ExtensionDriver): RequestListener & { dispose?: () => void } {
+export function createBackgroundMcpHandler(driver: ExtensionDriver): RequestListener & { dispose?: () => Promise<void> | void } {
   const state = createGeminiMcpState(driver);
-  // Pre-warm 1 McpServer instance and reuse idle servers across stateless HTTP requests
-  // to avoid reconstructing tool schemas on every MCP call.
-  const idlePool: McpServer[] = [createGeminiMcpServer(driver, state).server];
+  const openAiHandler = createOpenAiCompatHandler(driver, state.jobManager);
 
-  const handler: RequestListener & { dispose?: () => void } = (req, res) => {
-    const server = idlePool.pop() ?? createGeminiMcpServer(driver, state).server;
+  const handler: RequestListener & { dispose?: () => Promise<void> | void } = (req, res) => {
+    const urlPath = (req.url || "").split("?")[0];
+    if (
+      urlPath === "/v1/models" ||
+      urlPath === "/v1/chat/completions" ||
+      urlPath === "/v1/images/generations" ||
+      urlPath === "/v1/jobs/wait"
+    ) {
+      void openAiHandler(req, res).catch(() => {
+        if (!res.destroyed) {
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        }
+      });
+      return;
+    }
+    const { server } = createGeminiMcpServer(driver, state);
     const wantsStream = req.headers["x-gemini-stream-progress"] === "1";
     const transport = new StreamableHTTPServerTransport({ enableJsonResponse: !wantsStream });
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      void server
-        .close()
-        .then(() => {
-          if (idlePool.length < MAX_POOLED_SERVERS) {
-            idlePool.push(server);
-          }
-        })
-        .catch(() => {});
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      void server.close().catch(() => {});
     };
-    res.once("close", release);
-    res.once("finish", release);
+    res.once("close", close);
     void server
       .connect(transport)
-      .then(() => transport.handleRequest(req, res))
+      .then(() => {
+        if (!closed) return transport.handleRequest(req, res);
+      })
       .catch(() => {
-        if (!res.headersSent) res.writeHead(500);
-        res.end();
-        release();
+        if (!res.destroyed) {
+          if (!res.headersSent) res.writeHead(500);
+          res.end();
+        }
+        close();
       });
   };
-  handler.dispose = () => state.jobManager.dispose();
+  handler.dispose = () => {
+    state.jobManager.dispose();
+    return state.jobManager.flushCleanup();
+  };
   return handler;
 }
 

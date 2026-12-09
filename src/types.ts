@@ -138,6 +138,8 @@ export interface RpcProgressEvent {
   thoughtChars?: number;
   elapsedMs?: number;
   cid?: string;
+  authUser?: string;
+  keepalive?: boolean;
 }
 
 export interface UsageWindow {

@@ -21,6 +21,7 @@ A **zero-tab, minimal-permission MCP server** that bridges local AI coding agent
 - **Deep Research Cloud Detach**: Uses a brief background tab only to confirm `"Start research"`, then immediately closes the tab and polls Google's cloud zero-tab for up to 45 minutes.
 - **Lock-Free Parallelism, Carbon High-Thinking Default & Resilience**: Defaults to `Carbon` with high thinking enabled (420s timeout; preserves partial streamed text on timeout with `partial: true`; never defaults to `Hydrogen`). Supports parallel `Carbon` + `Neon` dual-perspective research, real-time progress (`stage`, `textChars`, `thoughtChars`), 135s sync-to-async handoff, compact 2,500-char inline preview when `saveToFile` writes the full report to disk, optional multi-account slot pooling (`GEMINI_AUTH_USER_POOL=0,1` or `authUserPool` in `bridge.json`), and batch polling with `gemini_poll(jobIds=[...])`.
 - **True Zero-Playwright Extension Mode**: `playwright` is optional and never imported at top level in extension mode—works cleanly with `npm install --omit=optional`.
+- **Built-in Local OpenAI-Compatible HTTP Gateway (`http://127.0.0.1:17321/v1`)**: Exposes loopback-only, Bearer-authenticated `GET /v1/models` (with `?include_notebooks=1` for live NotebookLM discovery), `POST /v1/chat/completions` (SSE streaming & JSON across `gemini-fast`, `gemini-carbon`, `gemini-council`, `gemini-council-brief`, and `gemini-notebook:<id>`), and `POST /v1/images/generations` (zero-tab `b64_json` image generation) using the token in `bridge.json`.
 
 ```mermaid
 flowchart LR
@@ -140,9 +141,11 @@ Supported actions: `list`, `get`, `create`, `update`, `pause`, `resume`, `confir
   }
 }
 
-// Poll one or multiple background jobs efficiently
-{ "tool": "gemini_poll", "arguments": { "jobIds": ["job_1", "job_2"], "waitMs": 0 } }
+// Return all snapshots when the first job finishes or awaits plan confirmation
+{ "tool": "gemini_poll", "arguments": { "jobIds": ["job_1", "job_2"] } }
 ```
+
+`gemini_poll` waits up to 25 seconds by default. Pass `waitMs: 0` for an immediate snapshot. Clients that request progress receive keepalives during the wait.
 
 ---
 
@@ -163,11 +166,13 @@ See [SECURITY.md](SECURITY.md) for the full threat model and disclosure policy.
 
 ## Exposed MCP Tools
 
-The extension exposes `gemini_ask`, `gemini_poll`, `gemini_sessions`, `gemini_status`, `gemini_usage`, `gemini_get_conversation`, `gemini_list_notebooks`, `gemini_list_gems`, and `gemini_tasks` by default.
+The extension exposes `gemini_ask`, `gemini_poll`, `gemini_sessions`, `gemini_status`, `gemini_usage`, `gemini_get_conversation`, `gemini_list_conversations`, `gemini_list_notebooks`, `gemini_list_gems`, and `gemini_tasks` by default.
 
 For `gemini_ask`, pass a `sessionKey` to reuse a named session, a `conversationId` to continue an existing chat, or `keepInHistory: true` to save a one-shot chat. These options, Deep Research, and Canvas automatically use session mode. Other one-shot calls use temporary mode where supported and clean up their remote chats by default. Existing callers can still pass `isolation` or `newChat`.
 
-Playwright/CDP and extension mode with `GEMINI_LEGACY_DOM_TOOLS=1` also expose `gemini_new_chat`, `gemini_send_message`, `gemini_stop_generation`, `gemini_wait_for_ready`, `gemini_list_conversations`, `gemini_open_conversation`, `gemini_list_models`, and `gemini_select_model`. `gemini_screenshot` is available only in Playwright/CDP mode.
+`gemini_list_conversations` queries Gemini Web history without opening a tab in default extension mode (extension 2.4.0 or newer). Pass `authUser` to select an account for listing, reading, or binding a conversation. `gemini_status(includeUsage=true)` returns the selected account under `usage` and the configured pool under `usageByAuthUser`.
+
+Playwright/CDP and extension mode with `GEMINI_LEGACY_DOM_TOOLS=1` also expose `gemini_new_chat`, `gemini_send_message`, `gemini_stop_generation`, `gemini_wait_for_ready`, `gemini_open_conversation`, `gemini_list_models`, and `gemini_select_model`. `gemini_screenshot` is available only in Playwright/CDP mode.
 
 ---
 

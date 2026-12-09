@@ -1,7 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { extractCanonicalConversationId } from "../core/cleanup-queue.js";
 import type { JobManager } from "../core/job-manager.js";
 import { finalizeExtraction, stripGeminiCites } from "../core/markdown.js";
+import type { SessionStore } from "../core/session-store.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import type { CodeBlock } from "../types.js";
 import { errorToolResult, isGatedStatus, okToolResult } from "./helpers.js";
@@ -23,13 +25,16 @@ function extractCodeBlocksFromMd(md: string): CodeBlock[] {
   return blocks;
 }
 
+const AUTH_USER = z.string().regex(/^\d+$/).optional().describe("Google multi-account slot index.");
 const GET_CONVERSATION_INPUT = {
+  authUser: AUTH_USER,
   conversationId: z.string().min(1).optional().describe("Conversation ID or URL."),
   lastNTurns: z.number().int().min(1).max(100).default(10).describe("Recent turns limit."),
   includeThoughts: z.boolean().default(false).describe("Include thoughts."),
 };
 
 const LIST_CONVERSATIONS_INPUT = {
+  authUser: AUTH_USER,
   limit: z.number().int().min(1).max(200).default(20).describe("Max conversations."),
   query: z.string().optional().describe("Case-insensitive title/ID filter."),
 };
@@ -42,6 +47,7 @@ export function registerHistoryTools(
   server: McpServer,
   driver: GeminiDriver,
   jobManager: JobManager,
+  sessionStore: SessionStore,
   includeLegacyDom: boolean,
 ): void {
   server.registerTool(
@@ -57,8 +63,23 @@ export function registerHistoryTools(
       },
       inputSchema: GET_CONVERSATION_INPUT,
     },
-    async ({ conversationId, lastNTurns, includeThoughts }) => {
+    async ({ conversationId, lastNTurns, includeThoughts, authUser }) => {
       try {
+        let targetSlot = authUser;
+        if (conversationId && driver.connectionMode === "extension" && targetSlot === undefined) {
+          targetSlot = conversationId.trim().match(/^(?:https?:\/\/[^/]+)?\/?u\/(\d+)\//i)?.[1];
+          if (targetSlot === undefined) {
+            const id = extractCanonicalConversationId(conversationId);
+            const slots = new Set((await sessionStore.list())
+              .filter((record) => extractCanonicalConversationId(record.conversationId) === id && id !== null)
+              .map((record) => record.authUser ?? record.url.match(/\/u\/(\d+)\//)?.[1])
+              .filter((slot) => slot !== undefined));
+            if (slots.size > 1) {
+              return errorToolResult("Multiple account slots match this conversation ID. Pass authUser explicitly.");
+            }
+            targetSlot = slots.values().next().value;
+          }
+        }
         // Zero-tab fast-path via hNvQHb (ListConversationTurns): no Chrome tab, no DOM lease needed!
         if (conversationId && typeof driver.fastGetConversation === "function") {
           try {
@@ -66,6 +87,7 @@ export function registerHistoryTools(
               conversationId,
               lastNTurns,
               includeThoughts,
+              authUser: targetSlot,
             });
             const turns = fastConv.turns.map((t) => {
               const md = stripGeminiCites(
@@ -122,13 +144,15 @@ export function registerHistoryTools(
         }
 
         const readTurns = async () => {
-          const preSession = await driver.inspectSession({ ensureOpen: true });
-          if (isGatedStatus(preSession)) {
-            return okToolResult({ ok: false, session: preSession, turns: [] });
+          if (!conversationId || targetSlot === undefined || driver.connectionMode !== "extension") {
+            const preSession = await driver.inspectSession({ ensureOpen: true });
+            if (isGatedStatus(preSession)) {
+              return okToolResult({ ok: false, session: preSession, turns: [] });
+            }
           }
 
           if (conversationId) {
-            const opened = await driver.openConversation(conversationId);
+            const opened = await driver.openConversation(conversationId, { authUser: targetSlot });
             if (opened.gateSnapshot) {
               return okToolResult({ ok: false, session: opened.gateSnapshot, turns: [] });
             }
@@ -188,13 +212,13 @@ export function registerHistoryTools(
     },
   );
 
-  if (!includeLegacyDom) return;
+  const fastOnly = driver.connectionMode === "extension" && !includeLegacyDom;
   server.registerTool(
     "gemini_list_conversations",
     {
       title: "List Recent Gemini Conversations",
       description:
-        "Expand the Gemini App sidebar if collapsed and list recent and pinned conversations. (For MCP-isolated sessions only, prefer gemini_sessions.)",
+        "List recent and pinned Gemini conversations. Uses zero-tab history in extension mode. For MCP-isolated sessions, use gemini_sessions.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -203,10 +227,10 @@ export function registerHistoryTools(
       },
       inputSchema: LIST_CONVERSATIONS_INPUT,
     },
-    async ({ limit, query }) => {
+    async ({ limit, query, authUser }) => {
       try {
-        const lease = await jobManager.withExclusiveLease("list_conversations", async () => {
-          const res = await driver.listConversations({ limit, query });
+        const list = async () => {
+          const res = await driver.listConversations({ limit, query, authUser, fastOnly });
           if (res.gateSnapshot) {
             return okToolResult({ ok: false, session: res.gateSnapshot, conversations: [] });
           }
@@ -215,7 +239,9 @@ export function registerHistoryTools(
             session: await driver.inspectSession({ ensureOpen: false }),
             conversations: res.conversations,
           });
-        });
+        };
+        if (fastOnly) return await list();
+        const lease = await jobManager.withExclusiveLease("list_conversations", list);
         if (lease.acquired) return lease.value;
         return okToolResult({
           ok: false, busy: true, activeJobId: lease.activeJobId, conversations: [],
@@ -226,6 +252,7 @@ export function registerHistoryTools(
     },
   );
 
+  if (!includeLegacyDom) return;
   server.registerTool(
     "gemini_open_conversation",
     {

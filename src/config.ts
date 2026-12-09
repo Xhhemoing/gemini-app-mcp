@@ -118,26 +118,32 @@ function parseAuthUserPool(value: string | string[] | undefined): string[] | und
   return unique.length > 0 ? unique : undefined;
 }
 
-function readBridgeAuthUser(bridgeConfigPath: string): string | undefined {
+function readBridgeDefaults(bridgeConfigPath: string): {
+  port?: number;
+  authUser?: string;
+  authUserPool?: string[];
+} {
+  let stored;
   try {
-    const raw = fs.readFileSync(bridgeConfigPath, "utf8");
-    const parsed = JSON.parse(raw) as { authUser?: string };
-    if (typeof parsed?.authUser !== "string") return undefined;
-    return parseAuthUser(parsed.authUser);
+    stored = JSON.parse(fs.readFileSync(bridgeConfigPath, "utf8"));
   } catch {
-    return undefined;
+    return {};
   }
-}
-
-function readBridgeAuthUserPool(bridgeConfigPath: string): string[] | undefined {
+  const defaults: ReturnType<typeof readBridgeDefaults> = {};
+  if (typeof stored?.port === "number" && Number.isInteger(stored.port) && stored.port >= 1024 && stored.port <= 65535) {
+    defaults.port = stored.port;
+  }
   try {
-    const raw = fs.readFileSync(bridgeConfigPath, "utf8");
-    const parsed = JSON.parse(raw) as { authUserPool?: string | string[] };
-    if (parsed?.authUserPool === undefined) return undefined;
-    return parseAuthUserPool(parsed.authUserPool);
+    defaults.authUser = parseAuthUser(stored?.authUser);
   } catch {
-    return undefined;
+    // Ignore an invalid stored slot.
   }
+  try {
+    defaults.authUserPool = parseAuthUserPool(stored?.authUserPool);
+  } catch {
+    // Ignore an invalid stored pool.
+  }
+  return defaults;
 }
 
 export function validateAppUrl(rawUrl: string, allowLocalUrl: boolean): string {
@@ -345,13 +351,6 @@ export function loadConfig(
     false,
   );
 
-  const extensionPort = parsePort(
-    typeof values["extension-port"] === "string" && values["extension-port"].length > 0
-      ? values["extension-port"]
-      : env.GEMINI_EXTENSION_PORT,
-    DEFAULT_EXTENSION_PORT,
-  );
-
   const extensionToken =
     typeof values["extension-token"] === "string" && values["extension-token"].trim().length > 0
       ? values["extension-token"].trim()
@@ -368,10 +367,17 @@ export function loadConfig(
     ? path.resolve(env.GEMINI_BRIDGE_CONFIG_PATH.trim())
     : path.join(appDataDir, "bridge.json");
 
-  const resolvedAuthUserPool = authUserPool ?? readBridgeAuthUserPool(bridgeConfigPath);
+  const bridgeDefaults = readBridgeDefaults(bridgeConfigPath);
+  const extensionPort = parsePort(
+    typeof values["extension-port"] === "string" && values["extension-port"].length > 0
+      ? values["extension-port"]
+      : env.GEMINI_EXTENSION_PORT,
+    bridgeDefaults.port ?? DEFAULT_EXTENSION_PORT,
+  );
+  const resolvedAuthUserPool = authUserPool ?? bridgeDefaults.authUserPool;
   const resolvedAuthUser =
     authUser ??
-    readBridgeAuthUser(bridgeConfigPath) ??
+    bridgeDefaults.authUser ??
     (resolvedAuthUserPool && resolvedAuthUserPool.length === 1 ? resolvedAuthUserPool[0] : undefined);
   const defaultUrlWithAuth = resolvedAuthUser
     ? `https://gemini.google.com/u/${resolvedAuthUser}/app`

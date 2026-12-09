@@ -631,6 +631,73 @@ it("uploads attachments via content-push, supports multi-turn inner[2], coalesce
   expect(removedTabIds).toEqual(expect.arrayContaining([slotA.tabId, slotB.tabId]));
 });
 
+it("keeps managed tab accounts isolated and uses the default session account for fast RPCs", async () => {
+  const noListener = { addListener: () => {} };
+  const updates = new Set<TabUpdateListener>();
+  const tabs = new Map<number, { id: number; url: string; status: string }>();
+  let nextId = 0;
+  const getTab = async (id: number) => {
+    const tab = tabs.get(id);
+    if (!tab) throw new Error(`No tab with id ${id}`);
+    return tab;
+  };
+  const context = vm.createContext({
+    URL, setTimeout, clearTimeout,
+    chrome: {
+      runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: {
+        local: { get: async () => ({ enabled: false, authUser: "1" }), set: async () => {} },
+        session: { get: async () => ({}), set: async () => {} },
+      },
+      tabs: {
+        onRemoved: noListener,
+        onUpdated: {
+          addListener: (fn: TabUpdateListener) => updates.add(fn),
+          removeListener: (fn: TabUpdateListener) => updates.delete(fn),
+        },
+        create: async ({ url }: { url: string }) => {
+          const tab = { id: ++nextId, url, status: "complete" };
+          tabs.set(tab.id, tab);
+          return tab;
+        },
+        get: getTab,
+        update: async (id: number, { url }: { url: string }) => {
+          const tab = await getTab(id);
+          tab.url = url;
+          for (const notify of updates) notify(id, { status: "complete" });
+          return tab;
+        },
+        remove: async (id: number) => tabs.delete(id),
+        query: async () => [...tabs.values()],
+        sendMessage: async (id: number, { appUrl }: { appUrl?: string }) => ({ url: (await getTab(id)).url, appUrl }),
+      },
+      scripting: { executeScript: async () => [{ documentId: "doc" }] },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    },
+  });
+  vm.runInContext(await readFile("extension/background.js", "utf8"), context);
+  const run = (code: string) => vm.runInContext(code, context);
+  await run(`handleRpcMethod("ensure_ready", { authUser: "2" })`);
+  await run(`handleRpcMethod("ensure_ready", { tabSlot: "alpha", authUser: "3" })`);
+  await run(`handleRpcMethod("open_conversation", { tabSlot: "beta", authUser: "4", id: "saved", url: "https://gemini.google.com/u/4/app/saved" })`);
+
+  expect(await run(`resolveEffectiveAuthSlot()`)).toBe(1);
+  expect(await run(`resolveEffectiveAuthSlot({ authUser: "0" })`)).toBe(0);
+  expect((await run(`handleRpcMethod("start_new_chat", {})`)).appUrl).toBe("https://gemini.google.com/u/2/app");
+  expect((await run(`handleRpcMethod("submit_prompt", { tabSlot: "alpha" })`)).url).toContain("/u/3/app");
+  expect((await run(`handleRpcMethod("extract_raw_turn", { tabSlot: "beta" })`)).url).toContain("/u/4/app/saved");
+  expect(await run(`handleRpcMethod("start_new_chat", { tabSlot: "alpha", authUser: "5" })`)).toEqual({
+    url: "https://gemini.google.com/u/5/app", appUrl: "https://gemini.google.com/u/5/app",
+  });
+  expect((await run(`handleRpcMethod("start_new_chat", { tabSlot: "alpha" })`)).appUrl).toBe("https://gemini.google.com/u/5/app");
+  expect((await run(`handleRpcMethod("select_model", { tabSlot: "beta", authUser: "6" })`)).url).toContain("/u/6/app");
+  expect((await run(`handleRpcMethod("upload_files", { tabSlot: "beta", authUser: "4" })`)).url).toContain("/u/4/app");
+  await run(`handleRpcMethod("close_managed_tab", { tabSlot: "alpha" })`);
+  expect((await run(`handleRpcMethod("ensure_ready", { tabSlot: "alpha" })`)).url).toContain("/u/1/app");
+  expect(await run(`resolveEffectiveAuthSlot()`)).toBe(1);
+});
+
 it("aborts in-flight fast_generate fetch via cancel_fast_generate and hydrates persisted slotManagedTabs", async () => {
   const source = await readFile("extension/background.js", "utf8");
   const noListener = { addListener: () => {} };
@@ -717,6 +784,94 @@ it("aborts in-flight fast_generate fetch via cancel_fast_generate and hydrates p
   expect(cancelRes.cancelled).toBe(true);
   await expect(fastPromise).rejects.toThrow(/FAST_CANCELLED:/);
   expect(aborted).toBe(true);
+});
+
+it.each(["remote", "explicit"])("aborts and cleans up a deferred fast job on %s socket close", async (closeMode) => {
+  const noListener = { addListener: () => {} };
+  let sawCid!: () => void;
+  const cidSeen = new Promise<void>((resolve) => { sawCid = resolve; });
+  const sockets: MockSocket[] = [];
+  class MockSocket {
+    static OPEN = 1;
+    readyState = MockSocket.OPEN;
+    listeners = new Map<string, (event: object) => unknown>();
+    send = vi.fn((body: string) => {
+      if (JSON.parse(body).progress?.cid === "abandoned") sawCid();
+    });
+    constructor() { sockets.push(this); }
+    addEventListener(type: string, listener: (event: object) => unknown) {
+      this.listeners.set(type, listener);
+    }
+    close() { this.readyState = 3; }
+  }
+
+  let streamSignal: AbortSignal | undefined;
+  let failStream!: (error: unknown) => void;
+  const deleteCalls: Array<{ url: string; body: string }> = [];
+  const fetchMock = async (url: string, init?: { signal?: AbortSignal; body?: string }) => {
+    if (url.endsWith("/app")) {
+      return new Response('{"SNlM0e":"close_xsrf_123456","cfb2h":"boq_gemini-web-uiserver_20261201.02_p0"}');
+    }
+    if (url.includes("StreamGenerate")) {
+      streamSignal = init?.signal;
+      const frame = [null, ["c_abandoned", "r_first"], null, null, [["rc_first", ["Draft"]]]];
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          failStream = (error) => controller.error(error);
+          controller.enqueue(new TextEncoder().encode(`${JSON.stringify([["wrb.fr", null, JSON.stringify(frame)]])}\n`));
+          streamSignal?.addEventListener("abort", () => failStream(streamSignal?.reason), { once: true });
+        },
+      }));
+    }
+    if (url.includes("rpcids=GzXR5e")) {
+      deleteCalls.push({ url, body: decodeURIComponent(init?.body ?? "") });
+      return new Response(`)]}'\n100\n${JSON.stringify([["wrb.fr", "GzXR5e", null, null, null, [], "generic"]])}\n`);
+    }
+    return new Response(null, { status: 404 });
+  };
+  let configuredAuthUser = "4";
+  const context = vm.createContext({
+    URL, URLSearchParams, AbortController, TextDecoder, crypto, setTimeout, clearTimeout,
+    WebSocket: MockSocket, fetch: fetchMock,
+    chrome: {
+      runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: {
+        local: { get: async () => ({ token: "placeholder".repeat(4), enabled: true, authUser: configuredAuthUser }) },
+      },
+      tabs: { onRemoved: noListener, onUpdated: noListener },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    },
+  });
+  vm.runInContext(await readFile("extension/background.js", "utf8"), context);
+  await vm.runInContext(`connectBridge()`, context);
+  vm.runInContext(`socketAuthenticated = true; sessionAuthUser = "4"; scheduleReconnect = () => {};`, context);
+
+  const ws = sockets[0];
+  const rpc = ws.listeners.get("message")!({ data: JSON.stringify({
+    type: "rpc", id: "rpc-1", method: "fast_generate",
+    params: { prompt: "Run a disposable job", model: "Hydrogen", deferTemporaryDelete: true,
+      ...(closeMode === "remote" ? { jobId: "fast-job" } : {}) },
+  }) });
+  await cidSeen;
+  configuredAuthUser = "3";
+  vm.runInContext(`sessionAuthUser = "3";`, context);
+  if (closeMode === "remote") {
+    ws.close();
+    ws.listeners.get("close")!({ code: 1006 });
+  } else {
+    vm.runInContext(`closeSocket()`, context);
+  }
+  const aborted = streamSignal?.aborted;
+  if (!aborted) failStream(new Error("Fixture released the live stream"));
+  await rpc;
+
+  expect(aborted).toBe(true);
+  expect(vm.runInContext(`inFlightRpcCount`, context)).toBe(0);
+  await vi.waitFor(() => expect(deleteCalls).toEqual([{
+    url: expect.stringContaining("/u/4/_/BardChatUi/data/batchexecute"),
+    body: expect.stringContaining("c_abandoned"),
+  }]));
 });
 
 it("extracts Field 43 citations, Field 7 generated images, detects model downgrade, mounts gemId, and runs batchexecute RPCs zero-tab", async () => {
@@ -962,13 +1117,14 @@ it("handles fast_delete_conversations normalization, XSRF retry, wrb.fr null suc
     },
   });
 
-  // 1. Batch delete normalizes c_ prefix, deduplicates, retries HTTP 400 XSRF, treats null wrb.fr & not_found as deleted
+  // 1. Batch delete normalizes c_ prefix, deduplicates, retries HTTP 400 XSRF, treats null wrb.fr & not_found as deleted (and flags notFound separately)
   const delRes = (await vm.runInContext(
     source + `\nhandleRpcMethod("fast_delete_conversations", { conversationIds: ["c_convA", "convA", "convB"], authUser: "1" });`,
     context,
-  )) as { deleted: string[]; failed: Array<{ id: string; error: string }> };
+  )) as { deleted: string[]; failed: Array<{ id: string; error: string }>; notFound?: string[] };
   expect(delRes.failed).toEqual([]);
   expect([...delRes.deleted].sort()).toEqual(["convA", "convB"]);
+  expect(delRes.notFound).toEqual(["convB"]);
   const delReq = calls.filter((c) => c.url.includes("rpcids=GzXR5e"));
   expect(delReq.length).toBe(3);
   expect(delReq.every((r) => r.url.includes("/u/1/_/BardChatUi/data/batchexecute"))).toBe(true);
@@ -1070,12 +1226,14 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
   expect(maZiqcPayloads[1]).toContain("cursor_p2");
 });
 
-it("runs Deep Research completely zero-tab (Turn 1 plan -> auto-confirm Turn 2 -> vCj0tc artifact hydration)", async () => {
+it.each(["complete", "timeout", "partial"])("runs zero-tab Deep Research through plan confirmation and handles %s polling", async (outcome) => {
   const source = await readFile("extension/background.js", "utf8");
   const noListener = { addListener: () => {} };
   const tabsCreate = vi.fn();
   const streamPayloads: Array<unknown[]> = [];
   let streamCall = 0;
+  let artifactReads = 0;
+  let now = Date.now();
 
   const fetchMock = vi.fn(async (url: string, init?: { body?: string }) => {
     const body = typeof init?.body === "string" ? init.body : "";
@@ -1141,12 +1299,16 @@ it("runs Deep Research completely zero-tab (Turn 1 plan -> auto-confirm Turn 2 -
       };
     }
     if (url.includes("rpcids=vCj0tc")) {
+      artifactReads += 1;
       const fullReport = "# QUIC vs TCP Fast Open\n\n" + "Detailed security and latency analysis of 0-RTT handshakes. ".repeat(8);
+      const report = artifactReads === 1 || outcome === "timeout"
+        ? ""
+        : outcome === "partial" ? fullReport + "More findings. ".repeat(artifactReads) : fullReport;
       const artBody = new Array(18).fill(null);
       artBody[0] = "im_dr_art_1";
       artBody[2] = "QUIC vs TCP Fast Open";
       artBody[10] = 3;
-      artBody[17] = [fullReport, [["https://datatracker.ietf.org/doc/html/rfc9000", "RFC 9000 QUIC"]], "en", []];
+      artBody[17] = [report, [["https://datatracker.ietf.org/doc/html/rfc9000", "RFC 9000 QUIC"]], "en", []];
       return {
         ok: true,
         status: 200,
@@ -1162,10 +1324,14 @@ it("runs Deep Research completely zero-tab (Turn 1 plan -> auto-confirm Turn 2 -
     URL,
     URLSearchParams,
     AbortController,
+    Date: class extends Date { static now() { return now; } },
     TextDecoder,
     TextEncoder,
     crypto: { randomUUID: () => "44444444-5555-6666-7777-888888888888" },
-    setTimeout,
+    setTimeout: (callback: () => void, delay: number) => {
+      if (delay !== 4_000 && delay !== 2_000) return setTimeout(callback, delay);
+      return setTimeout(() => { now += delay; callback(); }, 0);
+    },
     clearTimeout,
     fetch: fetchMock,
     chrome: {
@@ -1181,10 +1347,16 @@ it("runs Deep Research completely zero-tab (Turn 1 plan -> auto-confirm Turn 2 -
   });
 
   vm.runInContext(source, context);
-  const res = (await vm.runInContext(
-    `handleRpcMethod("fast_generate", { prompt: "Compare QUIC vs TFO", feature: "deep_research", temporary: false, deferTemporaryDelete: true, timeoutMs: 30000 });`,
+  const task = vm.runInContext(
+    `handleRpcMethod("fast_generate", { prompt: "Compare QUIC vs TFO", feature: "deep_research", temporary: false, deferTemporaryDelete: true, timeoutMs: 10000 });`,
     context,
-  )) as { text: string; sources?: Array<{ url: string }>; remoteConversationId: string };
+  ) as Promise<{ text: string; sources?: Array<{ url: string }>; remoteConversationId: string; partial?: boolean; partialTimeoutReason?: string }>;
+  if (outcome === "timeout") {
+    await expect(task).rejects.toThrow(/FAST_TIMEOUT: Deep Research did not finish within 10000ms/);
+    expect(tabsCreate).not.toHaveBeenCalled();
+    return;
+  }
+  const res = await task;
 
   expect(tabsCreate).not.toHaveBeenCalled();
   expect(streamPayloads).toHaveLength(2);
@@ -1196,6 +1368,12 @@ it("runs Deep Research completely zero-tab (Turn 1 plan -> auto-confirm Turn 2 -
   expect(res.remoteConversationId).toBe("dr_zero_1");
   expect(res.text).toContain("# QUIC vs TCP Fast Open");
   expect(res.sources?.some((s) => s.url === "https://datatracker.ietf.org/doc/html/rfc9000")).toBe(true);
+  if (outcome === "partial") {
+    expect(res.partial).toBe(true);
+    expect(res.partialTimeoutReason).toMatch(/FAST_TIMEOUT: Deep Research/);
+  } else {
+    expect(res.partial).toBeUndefined();
+  }
 });
 
 it("detaches confirmed Deep Research to zero-tab cloud polling (closes tab immediately and completes via hNvQHb)", async () => {

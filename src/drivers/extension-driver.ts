@@ -61,7 +61,7 @@ function withAuthUserUrl(appUrl: string, authUser?: string): string {
 export class ExtensionDriver implements GeminiDriver {
   readonly connectionMode: ConnectionMode = "extension";
   private readonly domMutex = new AsyncMutex();
-  private readonly slotMutexes = new Map<string, AsyncMutex>();
+  private readonly slotMutexes = new Map<string, { mutex: AsyncMutex; active: number }>();
   private readonly tabSlotStore = new AsyncLocalStorage<string>();
   private readonly bridge: ExtensionBridgeServer;
 
@@ -98,11 +98,17 @@ export class ExtensionDriver implements GeminiDriver {
   }
 
   releaseTabSlotMutex(slot: string): void {
-    this.slotMutexes.delete(slot);
+    const entry = this.slotMutexes.get(slot);
+    if (entry && entry.active === 0) {
+      this.slotMutexes.delete(slot);
+    }
   }
 
   async closeTabSlot(slot: string): Promise<void> {
-    this.slotMutexes.delete(slot);
+    const entry = this.slotMutexes.get(slot);
+    if (entry && entry.active === 0) {
+      this.slotMutexes.delete(slot);
+    }
     if (!this.bridge.isClientConnected()) return;
     await this.bridge.callRpc("close_managed_tab", { tabSlot: slot }, 6_000).catch(() => {});
   }
@@ -133,12 +139,20 @@ export class ExtensionDriver implements GeminiDriver {
   async withDomLock<T>(fn: () => Promise<T>): Promise<T> {
     const slot = this.currentTabSlot();
     if (!slot) return this.domMutex.runExclusive(fn);
-    let mutex = this.slotMutexes.get(slot);
-    if (!mutex) {
-      mutex = new AsyncMutex();
-      this.slotMutexes.set(slot, mutex);
+    let entry = this.slotMutexes.get(slot);
+    if (!entry) {
+      entry = { mutex: new AsyncMutex(), active: 0 };
+      this.slotMutexes.set(slot, entry);
     }
-    return mutex.runExclusive(fn);
+    entry.active += 1;
+    try {
+      return await entry.mutex.runExclusive(fn);
+    } finally {
+      entry.active -= 1;
+      if (entry.active === 0 && this.slotMutexes.get(slot) === entry) {
+        this.slotMutexes.delete(slot);
+      }
+    }
   }
 
   async ensureReady(opts?: {
@@ -229,8 +243,14 @@ export class ExtensionDriver implements GeminiDriver {
     opts?: { authUser?: string },
   ): Promise<{ id: string; gateSnapshot?: SessionSnapshot }> {
     return this.withDomLock(async () => {
-      const baseUrl = withAuthUserUrl(this.config.appUrl, opts?.authUser ?? this.config.authUser);
+      const authUser = opts?.authUser ?? this.config.authUser;
+      const baseUrl = withAuthUserUrl(this.config.appUrl, authUser);
       const target = normalizeConversationTarget(idOrUrl, baseUrl);
+      const targetUrl = new URL(target.url);
+      if (opts?.authUser !== undefined && targetUrl.hostname === "gemini.google.com") {
+        const path = targetUrl.pathname.replace(/^\/u\/\d+(?=\/)/, "");
+        targetUrl.pathname = `/u/${encodeURIComponent(opts.authUser)}${path}`;
+      }
       const res = await this.callSlotRpc<{
         id?: string;
         gateSnapshot?: SessionSnapshot;
@@ -238,8 +258,8 @@ export class ExtensionDriver implements GeminiDriver {
         "open_conversation",
         {
           id: target.id,
-          url: target.url,
-          authUser: opts?.authUser ?? this.config.authUser,
+          url: targetUrl.href,
+          authUser,
         },
         45_000,
       );
@@ -253,7 +273,10 @@ export class ExtensionDriver implements GeminiDriver {
   async listConversations(opts: {
     limit: number;
     query?: string;
+    authUser?: string;
+    fastOnly?: boolean;
   }): Promise<{ conversations: ConversationSummary[]; gateSnapshot?: SessionSnapshot }> {
+    const authUser = opts.authUser ?? this.config.authUser;
     if (
       this.config.appUrl.startsWith("https://gemini.google.com") &&
       isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 4, 0)
@@ -261,12 +284,13 @@ export class ExtensionDriver implements GeminiDriver {
       try {
         const fastList = await this.bridge.callRpc<ConversationSummary[]>(
           "fast_list_conversations",
-          { limit: opts.limit, query: opts.query, authUser: this.config.authUser },
+          { limit: opts.limit, query: opts.query, authUser },
           16_000,
         );
         if (Array.isArray(fastList)) {
           return { conversations: fastList };
         }
+        throw new Error("Gemini returned an invalid conversation list.");
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (msg.includes("NEEDS_LOGIN:")) {
@@ -274,7 +298,7 @@ export class ExtensionDriver implements GeminiDriver {
             conversations: [],
             gateSnapshot: {
               status: "needs_login",
-              url: this.config.appUrl,
+              url: withAuthUserUrl(this.config.appUrl, authUser),
               conversationId: null,
               title: null,
               currentModel: null,
@@ -283,8 +307,13 @@ export class ExtensionDriver implements GeminiDriver {
             },
           };
         }
-        // Fall back to DOM sidebar listing
+        if (opts.fastOnly || opts.authUser !== undefined) throw err;
       }
+    } else if (opts.fastOnly || opts.authUser !== undefined) {
+      if (!this.bridge.isClientConnected()) {
+        throw new Error("Chrome extension is not connected for zero-tab conversation listing.");
+      }
+      throw new Error("Zero-tab conversation listing requires the Gemini Web URL and extension >= 2.4.0.");
     }
     return this.withDomLock(async () => {
       const res = await this.callSlotRpc<
@@ -380,7 +409,7 @@ export class ExtensionDriver implements GeminiDriver {
           previousModel?: string | null;
           selectedModel?: string;
           gateSnapshot?: SessionSnapshot;
-        }>("select_model", { model });
+        }>("select_model", { model }, 12_000);
         return {
           previousModel: res.previousModel ?? null,
           selectedModel: res.selectedModel ?? model,
@@ -392,7 +421,7 @@ export class ExtensionDriver implements GeminiDriver {
           const check = await this.callSlotRpc<{
             currentModel?: string | null;
             models?: ModelOption[];
-          }>("list_models");
+          }>("list_models", {}, 7_000);
           const candidates = resolveModelQueryCandidates(model);
           const active = (check.models ?? []).find((m) => {
             if (!m.selected) return false;

@@ -8,6 +8,7 @@ import {
   extractCanonicalConversationId,
   normalizeConversationId,
   type CleanupRecord,
+  type VerifyCleanupRecord,
 } from "./cleanup-queue.js";
 import type {
   CanvasArtifact,
@@ -23,12 +24,19 @@ import type {
   StreamProbe,
 } from "../types.js";
 import {
+  extractMarkdownH2Outline,
   prepareUploadFiles,
   saveGeneratedImages,
   saveReportToFile,
+  stripInlineDataImageBase64,
   truncateMarkdown,
 } from "./artifacts.js";
 import { finalizeExtraction, renderFullReportMarkdown, stripGeminiCites } from "./markdown.js";
+import {
+  buildCrossCritiquePrompt,
+  mergeCrossReviewFinalMarkdown,
+  type CrossReviewState,
+} from "./cross-review.js";
 import type { ManagedSessionRecord, SessionStore } from "./session-store.js";
 import {
   SlotCapabilityRouter,
@@ -68,8 +76,11 @@ export interface AskOptions {
   downloadImagesDir?: string;
   includeImagesInline?: boolean;
   maxResponseChars?: number;
+  disableCarbonFallback?: boolean;
+  skipAutoCache?: boolean;
   timeoutMs?: number;
   syncWaitCapMs?: number;
+  crossReview?: boolean;
   onProgress?: (progress: RpcProgressEvent) => void;
 }
 
@@ -139,6 +150,7 @@ export interface JobSnapshot {
     elapsedMs: number;
   };
   suspiciousShortReply?: boolean;
+  crossReview?: CrossReviewState;
   session: SessionSnapshot;
   cleanup?: JobCleanup;
   response?: {
@@ -146,6 +158,7 @@ export interface JobSnapshot {
     plainText?: string;
     truncated: boolean;
     totalChars: number;
+    outline?: string[];
     thoughts?: string;
     codeBlocks: CodeBlock[];
     sources?: SourceLink[];
@@ -172,6 +185,8 @@ interface InternalJobState {
   modelDowngraded?: boolean;
   tabSlot?: string;
   fastPromise?: Promise<void>;
+  crossReview?: CrossReviewState;
+  crossChildJobIds?: Set<string>;
   fastResearchPlanCursor?: {
     conversationId: string;
     responseId: string;
@@ -197,6 +212,7 @@ interface InternalJobState {
   targetConversationId?: string | null;
   previousConversationId?: string | null;
   cleanupKey?: string;
+  trackedWalKey?: string;
   cleanupPromise?: Promise<void>;
   lastClientActivityAt: number;
   released?: boolean;
@@ -227,6 +243,8 @@ interface InternalJobState {
   downloadImagesDir?: string;
   includeImagesInline: boolean;
   maxResponseChars: number;
+  explicitMaxResponseChars?: boolean;
+  skipAutoCache?: boolean;
   artifactsPromise?: Promise<void>;
   savedFile?: { path: string; bytes: number };
   savedFileError?: string;
@@ -261,7 +279,14 @@ const MAX_INLINE_TEXT_TOTAL_BYTES = 128 * 1024;
 const RECENT_JOB_WINDOW_MS = 10 * 60_000;
 const DEFAULT_INLINE_MAX_RESPONSE_CHARS = 12_000;
 const DEFAULT_SAVED_FILE_PREVIEW_CHARS = 2_500;
+const AUTO_CACHE_THRESHOLD_CHARS = 2_000;
 const AUTH_SLOT_COOLDOWN_MS = 5 * 60_000;
+
+function isCarbonModelName(model?: string): boolean {
+  const trimmed = (model ?? "").trim();
+  if (!trimmed) return true; // default single-model is Carbon
+  return /carbon|pro|thinking/i.test(trimmed);
+}
 
 function resolveDefaultMaxResponseChars(opts: Pick<AskOptions, "maxResponseChars" | "saveToFile">): number {
   if (typeof opts.maxResponseChars === "number") return opts.maxResponseChars;
@@ -327,6 +352,11 @@ function maybeInlineSmallTextFilesForFast(
 const STALE_JOB_LEASE_TTL_MS = 15 * 60_000;
 const TIMED_OUT_LEASE_TTL_MS = 60_000;
 const DELETE_BATCH_SIZE = 25;
+const FRESH_NOT_FOUND_GRACE_MS = 30_000;
+const FRESH_NOT_FOUND_RETRY_MS = 6_000;
+const VERIFY_FIRST_DELAY_MS = 8_000;
+const VERIFY_SECOND_DELAY_MS = 18_000;
+const VERIFY_INITIAL_CHECKS = 2;
 
 function requestedConversationId(raw?: string): string | null {
   return extractCanonicalConversationId(raw);
@@ -415,6 +445,11 @@ function isTerminalJobStatus(status: JobStatus): boolean {
   );
 }
 
+function isPollReady(status: JobStatus): boolean {
+  return isTerminalJobStatus(status) ||
+    status === "awaiting_research_plan" || status === "timed_out" || status === "gated";
+}
+
 function isGatedSession(session: SessionSnapshot): boolean {
   return (
     session.status === "needs_login" ||
@@ -450,6 +485,18 @@ async function sleepForPoll(ms: number, signal: AbortSignal): Promise<void> {
   }
 }
 
+async function waitForFastPoll(settled: Promise<unknown>, waitMs: number, signal?: AbortSignal): Promise<void> {
+  const timer = new AbortController();
+  const cancelTimer = () => timer.abort();
+  signal?.addEventListener("abort", cancelTimer, { once: true });
+  try {
+    if (!signal?.aborted) await Promise.race([settled, sleepForPoll(waitMs, timer.signal)]);
+  } finally {
+    cancelTimer();
+    signal?.removeEventListener("abort", cancelTimer);
+  }
+}
+
 /**
  * Coordinates the single-tab TurnLease across synchronous (`wait: true`) and
  * asynchronous (`wait: false` / Deep Research) turns, runs Node-scheduled
@@ -466,7 +513,11 @@ export class JobManager {
 
   private readonly pendingAsks = new Set<ConversationReference>();
   private readonly draining = new AsyncMutex();
+  private readonly verifying = new AsyncMutex();
+  private readonly carbonSemaphore = new AsyncMutex();
   private readonly maintenanceTimer: NodeJS.Timeout;
+  private verifyTimer: NodeJS.Timeout | null = null;
+  private retryCleanupTimer: NodeJS.Timeout | null = null;
   private readonly disconnectMaintenance?: () => void;
   private maintenanceTail: Promise<void> = Promise.resolve();
   private maintenanceError?: string;
@@ -523,6 +574,14 @@ export class JobManager {
   dispose(): void {
     this.disposed = true;
     clearInterval(this.maintenanceTimer);
+    if (this.verifyTimer) {
+      clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
+    }
+    if (this.retryCleanupTimer) {
+      clearTimeout(this.retryCleanupTimer);
+      this.retryCleanupTimer = null;
+    }
     this.disconnectMaintenance?.();
     for (const job of this.jobs.values()) {
       if (job.autoDriverTimer) {
@@ -539,6 +598,13 @@ export class JobManager {
     }
     this.cancelIdleTabClose();
     for (const slot of this.slotCloseTimers.keys()) this.cancelIdleTabClose(slot);
+  }
+
+  async flushCleanup(timeoutMs = 1_500): Promise<void> {
+    await Promise.race([
+      this.cleanupQueue.flush().catch(() => {}),
+      delay(timeoutMs),
+    ]);
   }
 
   private startBackgroundAutoDriver(job: InternalJobState): void {
@@ -603,6 +669,9 @@ export class JobManager {
     const maintenance = this.maintenanceTail.then(async () => {
       if (this.disposed) return;
       await this.reclaimLeaseIfSettledOrStale();
+      await this.cleanupQueue.promoteOrphanedInFlight(
+        (ownerId) => this.activeFastJobIds.has(ownerId) || this.activeDomJobIds.has(ownerId),
+      );
       const ttl = this.driver.config.sessionTtlMs ?? 86_400_000;
       if (ttl > 0) {
         await this.sessionStore.sweepExpired(ttl, Date.now(), (record) => this.isProtected(record), async (records) => {
@@ -610,6 +679,7 @@ export class JobManager {
         });
       }
       await this.drainCleanupQueue(undefined, reconnected);
+      await this.verifyDeletedConversations();
       this.maintenanceError = undefined;
     });
     this.maintenanceTail = maintenance.catch(() => {});
@@ -668,17 +738,26 @@ export class JobManager {
       authUser: params.authUser,
       origin: "user_bound",
     });
-    // Purge any queued deletion for this newly user-bound conversation immediately
-    const queued = await this.cleanupQueue.list().catch(() => []);
-    const toPurge = queued
-      .filter(
-        (r) =>
-          r.conversationId === params.conversationId &&
-          sameAuthUser(params.authUser ?? this.driver.config.authUser, r.authUser),
-      )
-      .map((r) => r.key);
+    // Purge any queued/in-flight/verify deletion for this newly user-bound conversation immediately
+    const [queued, inFlight, verifyList] = await Promise.all([
+      this.cleanupQueue.list().catch(() => []),
+      this.cleanupQueue.listInFlight().catch(() => []),
+      this.cleanupQueue.listVerify().catch(() => []),
+    ]);
+    const matchTarget = (r: { conversationId: string; authUser?: string }) =>
+      r.conversationId === params.conversationId &&
+      sameAuthUser(params.authUser ?? this.driver.config.authUser, r.authUser);
+    const toPurge = queued.filter(matchTarget).map((r) => r.key);
+    const inFlightPurge = inFlight.filter(matchTarget).map((r) => r.key);
+    const verifyPurge = verifyList.filter(matchTarget).map((r) => r.key);
     if (toPurge.length > 0) {
       await this.cleanupQueue.markSucceeded(toPurge).catch(() => {});
+    }
+    if (inFlightPurge.length > 0) {
+      await this.cleanupQueue.untrackInFlight(inFlightPurge).catch(() => {});
+    }
+    if (verifyPurge.length > 0) {
+      await this.cleanupQueue.advanceVerify({ removeKeys: verifyPurge }).catch(() => {});
     }
     return record;
   }
@@ -796,6 +875,14 @@ export class JobManager {
               }
               return false;
             }
+            if (
+              !keys &&
+              record.ownerType === "job" &&
+              record.ownerId &&
+              (this.activeFastJobIds.has(record.ownerId) || this.activeDomJobIds.has(record.ownerId))
+            ) {
+              return false;
+            }
             return !this.isProtected(record, record.ownerType === "job" ? record.ownerId : undefined);
           });
           if (newlyBoundKeys.length > 0) {
@@ -804,6 +891,8 @@ export class JobManager {
           if (batch.length === 0) continue;
           const ids = batch.map((record) => record.conversationId);
           const succeeded: string[] = [];
+          const toVerifyTwoPass: Array<{ conversationId: string; authUser?: string; reason: string }> = [];
+          const toVerifyOnePass: Array<{ conversationId: string; authUser?: string; reason: string }> = [];
           if (!this.driver.deleteConversations) {
             for (const record of batch) outcomes.set(record.key, {
               remoteDeleted: false, queued: true, error: "DELETE_UNSUPPORTED",
@@ -813,13 +902,47 @@ export class JobManager {
           const result = await this.driver.deleteConversations(ids, { authUser }).catch((err) => ({
             deleted: [],
             failed: ids.map((id) => ({ id, error: errorMessage(err) })),
+            notFound: [],
             unsupported: false,
           }));
           const deleted = new Set(result.deleted.map(normalizeConversationId));
+          const notFound = new Set((result.notFound ?? []).map(normalizeConversationId));
+          const canVerify = this.canVerifyWithListConversations();
           for (const record of batch) {
             if (deleted.has(record.conversationId)) {
+              const prematureNotFound =
+                notFound.has(record.conversationId) &&
+                now - record.createdAt < FRESH_NOT_FOUND_GRACE_MS;
+              if (prematureNotFound) {
+                await this.cleanupQueue.markFailed(record.key, "FRESH_NOT_FOUND_RACE", now, {
+                  countAttempt: false,
+                  retryAfterMs: FRESH_NOT_FOUND_RETRY_MS,
+                });
+                outcomes.set(record.key, {
+                  remoteDeleted: false,
+                  queued: true,
+                  error: "FRESH_NOT_FOUND_RACE",
+                });
+                this.scheduleCleanupRetry(FRESH_NOT_FOUND_RETRY_MS);
+                continue;
+              }
               succeeded.push(record.key);
               outcomes.set(record.key, { remoteDeleted: true });
+              if (canVerify && record.reason !== "resurrected_after_delete_final") {
+                if (record.reason === "resurrected_after_delete") {
+                  toVerifyOnePass.push({
+                    conversationId: record.conversationId,
+                    authUser: record.authUser,
+                    reason: "resurrected_after_delete_final",
+                  });
+                } else {
+                  toVerifyTwoPass.push({
+                    conversationId: record.conversationId,
+                    authUser: record.authUser,
+                    reason: record.reason,
+                  });
+                }
+              }
             } else {
               const error = result.failed.find(({ id }) => normalizeConversationId(id) === record.conversationId)?.error ??
                 "Remote deletion was not confirmed.";
@@ -835,7 +958,23 @@ export class JobManager {
               outcomes.set(record.key, { remoteDeleted: false, queued: true, error });
             }
           }
-          if (succeeded.length > 0) await this.cleanupQueue.markSucceeded(succeeded);
+          if (succeeded.length > 0) {
+            await this.cleanupQueue.markSucceeded(succeeded);
+            await this.cleanupQueue.untrackInFlight(succeeded).catch(() => {});
+          }
+          if (toVerifyTwoPass.length > 0) {
+            await this.cleanupQueue
+              .scheduleVerify(toVerifyTwoPass, VERIFY_FIRST_DELAY_MS, VERIFY_INITIAL_CHECKS, now)
+              .catch(() => {});
+          }
+          if (toVerifyOnePass.length > 0) {
+            await this.cleanupQueue
+              .scheduleVerify(toVerifyOnePass, VERIFY_FIRST_DELAY_MS, 1, now)
+              .catch(() => {});
+          }
+          if (toVerifyTwoPass.length > 0 || toVerifyOnePass.length > 0) {
+            void this.scheduleNextVerifyTimer().catch(() => {});
+          }
         }
       }
       for (const key of keys ?? []) {
@@ -849,6 +988,175 @@ export class JobManager {
       }
       return outcomes;
     }, 300_000);
+  }
+
+  private canVerifyWithListConversations(): boolean {
+    return (
+      Boolean(this.driver.config?.appUrl?.startsWith("https://gemini.google.com")) &&
+      typeof this.driver.listConversations === "function" &&
+      typeof this.driver.deleteConversations === "function"
+    );
+  }
+
+  private scheduleCleanupRetry(delayMs: number): void {
+    if (this.disposed) return;
+    if (this.retryCleanupTimer) return;
+    this.retryCleanupTimer = setTimeout(() => {
+      this.retryCleanupTimer = null;
+      if (this.disposed) return;
+      void this.drainCleanupQueue().catch(() => {});
+    }, Math.max(1_000, delayMs));
+    this.retryCleanupTimer.unref?.();
+  }
+
+  private async scheduleNextVerifyTimer(): Promise<void> {
+    if (this.disposed || !this.canVerifyWithListConversations()) return;
+    const items = await this.cleanupQueue.listVerify().catch(() => []);
+    if (this.verifyTimer) {
+      clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
+    }
+    if (items.length === 0 || this.disposed) return;
+    const earliest = Math.min(...items.map((item) => item.nextCheckAt));
+    const waitMs = Math.max(1_000, Math.min(60_000, earliest - Date.now()));
+    this.verifyTimer = setTimeout(() => {
+      this.verifyTimer = null;
+      if (this.disposed) return;
+      void this.verifyDeletedConversations().catch(() => {});
+    }, waitMs);
+    this.verifyTimer.unref?.();
+  }
+
+  verifyDeletedConversations(now = Date.now()): Promise<{ verifiedGone: number; resurrected: string[] }> {
+    return this.verifying.runExclusive(async () => {
+      if (
+        this.disposed ||
+        !this.canVerifyWithListConversations() ||
+        this.driver.isConnected?.() === false
+      ) {
+        return { verifiedGone: 0, resurrected: [] };
+      }
+      const due = await this.cleanupQueue.getDueVerify(now).catch(() => []);
+      if (due.length === 0) {
+        await this.scheduleNextVerifyTimer();
+        return { verifiedGone: 0, resurrected: [] };
+      }
+      const sessions = await this.sessionStore.list().catch(() => []);
+      const groups = new Map<string | undefined, VerifyCleanupRecord[]>();
+      const removeKeys: string[] = [];
+      const expectedDeletedAt: Record<string, number> = {};
+      const reschedule: Array<{ key: string; nextCheckAt: number; checksRemaining: number; expectedDeletedAt: number }> = [];
+      const resurrectedIds: string[] = [];
+      const resurrectedKeys = new Set<string>();
+      let verifiedGone = 0;
+
+      for (const entry of due) {
+        const matchedSession = sessions.find(
+          (session) =>
+            requestedConversationId(session.conversationId) === entry.conversationId &&
+            sameAuthUser(this.sessionAuthUser(session), entry.authUser),
+        );
+        if (matchedSession) {
+          removeKeys.push(entry.key);
+          expectedDeletedAt[entry.key] = entry.deletedAt;
+          continue;
+        }
+        if (this.isProtected({ conversationId: entry.conversationId, authUser: entry.authUser })) {
+          continue;
+        }
+        const groupAuth = entry.authUser !== undefined && entry.authUser !== "" ? entry.authUser : undefined;
+        let group = groups.get(groupAuth);
+        if (!group) {
+          group = [];
+          groups.set(groupAuth, group);
+        }
+        group.push(entry);
+      }
+
+      for (const [authUser, group] of groups) {
+        let listRes;
+        try {
+          listRes = await this.driver.listConversations({ limit: 50, authUser, fastOnly: true });
+        } catch {
+          // Leave verify entries intact to retry on next maintenance cycle
+          continue;
+        }
+        if (listRes.gateSnapshot) continue;
+        const liveIds = new Set(
+          (listRes.conversations ?? [])
+            .map((c) => normalizeConversationId(c.id))
+            .filter((id): id is string => Boolean(id)),
+        );
+        for (const entry of group) {
+          if (liveIds.has(entry.conversationId)) {
+            resurrectedIds.push(entry.conversationId);
+            removeKeys.push(entry.key);
+            expectedDeletedAt[entry.key] = entry.deletedAt;
+            const nextReason =
+              entry.reason === "resurrected_after_delete"
+                ? "resurrected_after_delete_final"
+                : "resurrected_after_delete";
+            const reQueued = await this.cleanupQueue
+              .enqueue({
+                conversationId: entry.conversationId,
+                authUser: entry.authUser,
+                reason: nextReason,
+                ownerType: "job",
+              })
+              .catch(() => null);
+            if (reQueued) resurrectedKeys.add(reQueued.key);
+          } else if (entry.checksRemaining > 1) {
+            reschedule.push({
+              key: entry.key,
+              nextCheckAt: now + VERIFY_SECOND_DELAY_MS,
+              checksRemaining: entry.checksRemaining - 1,
+              expectedDeletedAt: entry.deletedAt,
+            });
+          } else {
+            removeKeys.push(entry.key);
+            expectedDeletedAt[entry.key] = entry.deletedAt;
+            verifiedGone += 1;
+          }
+        }
+      }
+
+      if (removeKeys.length > 0 || reschedule.length > 0) {
+        await this.cleanupQueue.advanceVerify({ removeKeys, expectedDeletedAt, reschedule }).catch(() => {});
+      }
+      if (resurrectedKeys.size > 0) {
+        await this.drainCleanupQueue(resurrectedKeys).catch(() => {});
+      }
+      await this.scheduleNextVerifyTimer();
+      return { verifiedGone, resurrected: resurrectedIds };
+    }, 60_000);
+  }
+
+  private trackJobWal(job: InternalJobState, cid: string, authUser?: string): void {
+    const clean = normalizeConversationId(cid);
+    if (!clean) return;
+    const effectiveAuth = authUser ?? job.authUser ?? this.driver.config.authUser;
+    const key = `${effectiveAuth ?? ""}:${clean}`;
+    if (job.trackedWalKey === key) return;
+    const prevKey = job.trackedWalKey;
+    job.trackedWalKey = key;
+    if (prevKey) {
+      void this.cleanupQueue.untrackInFlight([prevKey]).catch(() => {});
+    }
+    void this.cleanupQueue
+      .trackInFlight({
+        conversationId: clean,
+        authUser: effectiveAuth,
+        reason: "in_flight_crash_recovery",
+        ownerId: job.jobId,
+      })
+      .catch(() => {});
+  }
+
+  private untrackJobWal(job: InternalJobState): void {
+    const key = job.trackedWalKey;
+    if (!key) return;
+    job.trackedWalKey = undefined;
+    void this.cleanupQueue.untrackInFlight([key]).catch(() => {});
   }
 
   private clearDeletedConversation(job: InternalJobState): void {
@@ -866,6 +1174,7 @@ export class JobManager {
     if (id && id !== job.previousConversationId) {
       job.remoteConversationId = id;
       job.authUser = authUserFromUrl(session.url) ?? job.authUser;
+      this.trackJobWal(job, id, job.authUser);
     }
   }
 
@@ -885,6 +1194,7 @@ export class JobManager {
     return job.cleanupPromise ??= (async () => {
       try {
         const record = await this.queueJobDeletion(job, id, job.fallbackReason ?? job.status);
+        this.untrackJobWal(job);
         job.cleanupKey = record.key;
         job.cleanup = { policy: "auto_delete", remoteDeleted: false, queued: true };
         await this.drainCleanupQueue(new Set([record.key]));
@@ -898,6 +1208,12 @@ export class JobManager {
 
   private async finishDomJob(job: InternalJobState): Promise<void> {
     await this.materializeArtifactsOnce(job);
+    if (job.disposable && job.submitted && !job.remoteConversationId) {
+      const snap = await this.runInJobSlot(job.tabSlot, () =>
+        this.driver.inspectSession({ ensureOpen: false }),
+      ).catch(() => null);
+      if (snap) this.observeDomSession(job, snap);
+    }
     await this.finalizeJobCleanup(job);
     job.released = true;
     this.releaseLease(job.jobId);
@@ -1236,10 +1552,13 @@ export class JobManager {
               }))
           : undefined;
 
+      const outline =
+        job.savedFile && truncated.truncated ? extractMarkdownH2Outline(ext.markdown, 10) : [];
       responseObj = {
         markdown: truncated.text,
         truncated: truncated.truncated,
         totalChars: truncated.totalChars,
+        ...(outline.length > 0 ? { outline } : {}),
         ...(ext.thoughts ? { thoughts: ext.thoughts } : {}),
         codeBlocks: ext.codeBlocks,
         ...(job.includeSources && ext.sources.length > 0 ? { sources: ext.sources } : {}),
@@ -1272,7 +1591,9 @@ export class JobManager {
           ? 60
           : phase === "kickoff"
             ? 15
-            : job.progressStage === "thinking" || job.progressStage === "requesting"
+            : job.progressStage === "thinking" ||
+                job.progressStage === "requesting" ||
+                job.progressStage?.startsWith("cross_")
               ? 15
               : 5
         : 0;
@@ -1310,6 +1631,15 @@ export class JobManager {
           }
         : {}),
       ...(job.suspiciousShortReply ? { suspiciousShortReply: true } : {}),
+      ...(job.crossReview
+        ? {
+            crossReview: {
+              ...job.crossReview,
+              r1: { ...job.crossReview.r1 },
+              r2: { ...job.crossReview.r2 },
+            },
+          }
+        : {}),
       session: job.session,
       ...(responseObj ? { response: responseObj } : {}),
       cleanup: job.cleanup,
@@ -1325,7 +1655,60 @@ export class JobManager {
     return job.artifactsPromise;
   }
 
+  private resolveAutoCacheDir(): string {
+    if (this.driver.config.outputRoot) {
+      return path.join(this.driver.config.outputRoot, ".gemini-cache");
+    }
+    return path.join(path.dirname(this.sessionStore.filePath), "cache");
+  }
+
   private async materializeArtifacts(job: InternalJobState, extracted: ExtractedResponse): Promise<void> {
+    if (extracted.markdown && extracted.markdown.includes("data:image/")) {
+      try {
+        const imgDir = job.downloadImagesDir
+          ? job.downloadImagesDir
+          : job.saveToFile
+            ? path.dirname(path.resolve(job.saveToFile))
+            : this.resolveAutoCacheDir();
+        const stripped = await stripInlineDataImageBase64(extracted.markdown, imgDir, job.jobId, {
+          outputRoot: this.driver.config.outputRoot,
+        });
+        extracted.markdown = stripped.markdown;
+        if (stripped.savedImages.length > 0) {
+          job.savedImages = [...(job.savedImages ?? []), ...stripped.savedImages];
+        }
+      } catch {
+        // Non-fatal: keep original markdown if disk extraction fails
+      }
+    }
+
+    if (
+      !job.saveToFile &&
+      !job.explicitMaxResponseChars &&
+      !job.skipAutoCache &&
+      extracted.markdown.length > AUTO_CACHE_THRESHOLD_CHARS
+    ) {
+      try {
+        const stamp = new Date().toISOString().slice(0, 10);
+        const autoPath = path.join(this.resolveAutoCacheDir(), `${stamp}-${job.jobId}.md`);
+        const fullReport = renderFullReportMarkdown({
+          markdown: extracted.markdown,
+          thoughts: extracted.thoughts,
+          canvas: extracted.canvas,
+          sources: job.includeSources ? extracted.sources : undefined,
+          model: job.session.currentModel,
+          conversationUrl: job.disposable ? undefined : job.session.url,
+        });
+        const saved = await saveReportToFile(autoPath, fullReport, {
+          outputRoot: this.driver.config.outputRoot,
+          overwrite: true,
+        });
+        job.savedFile = { path: saved.savedPath, bytes: saved.bytes };
+        job.maxResponseChars = Math.min(job.maxResponseChars, AUTO_CACHE_THRESHOLD_CHARS);
+      } catch {
+        // Non-fatal: fall back to normal inline truncation
+      }
+    }
 
     if (job.saveToFile) {
       try {
@@ -1364,6 +1747,16 @@ export class JobManager {
             reason: err instanceof Error ? err.message : String(err),
           },
         ];
+      }
+    } else if (job.includeImagesInline && extracted.images.length > 0) {
+      const failedInline = extracted.images
+        .filter((img) => !img.base64)
+        .map((img) => ({
+          url: img.url,
+          reason: img.extractionError || "missing_image_bytes",
+        }));
+      if (failedInline.length > 0) {
+        job.failedImages = failedInline;
       }
     }
     if (!job.includeImagesInline) extracted.images = [];
@@ -1504,6 +1897,8 @@ export class JobManager {
       downloadImagesDir: opts.downloadImagesDir,
       includeImagesInline: Boolean(opts.includeImagesInline),
       maxResponseChars: resolveDefaultMaxResponseChars(opts),
+      explicitMaxResponseChars: typeof opts.maxResponseChars === "number",
+      skipAutoCache: opts.skipAutoCache,
       session: {
         status: "generating",
         url: sessionRecord?.url ?? this.driver.config.appUrl,
@@ -1584,10 +1979,14 @@ export class JobManager {
       let isNewSessionTurn1 = Boolean(opts.sessionKey && !sessionRecord);
       let watchdogFired = false;
       const handleProgress = (p: RpcProgressEvent) => {
+        if (p.authUser !== undefined && !job.authUser) {
+          job.authUser = p.authUser;
+        }
         if (p.cid) {
           const earlyCid = normalizeConversationId(p.cid);
           if (earlyCid && !followUpNow && (ctx.disposable || isNewSessionTurn1)) {
             job.remoteConversationId = earlyCid;
+            this.trackJobWal(job, earlyCid, p.authUser ?? job.authUser);
           }
         }
         if (isTerminalJobStatus(job.status)) return;
@@ -1638,13 +2037,13 @@ export class JobManager {
           feature === "default" && ctx.preparedFiles.length > 0
             ? maybeInlineSmallTextFilesForFast(opts.prompt, ctx.preparedFiles)
             : { prompt: opts.prompt, remainingFiles: ctx.preparedFiles, inlinedNames: [] };
-        const runFastGenerateOnce = (targetAuthUser?: string) =>
+        const runFastGenerateOnce = (targetAuthUser?: string, modelOverride?: string) =>
           this.driver.fastGenerate!({
             jobId,
             prompt: fastInput.prompt,
             ...(feature !== "default" ? { feature } : {}),
             ...(feature === "deep_research" ? { researchPlanAction: opts.researchPlanAction ?? "auto_confirm" } : {}),
-            model: opts.model,
+            model: modelOverride ?? opts.model,
             ...(opts.gemId ? { gemId: opts.gemId } : {}),
             ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
             temporary,
@@ -1663,7 +2062,49 @@ export class JobManager {
             onProgress: handleProgress,
           });
 
-        let res = await runFastGenerateOnce(resolvedAuthUser);
+        const useCarbonLock = feature === "default" && isCarbonModelName(opts.model);
+        const executeWithCarbonGuard = async (targetAuthUser?: string) => {
+          if (!useCarbonLock) {
+            return runFastGenerateOnce(targetAuthUser);
+          }
+          try {
+            return await this.carbonSemaphore.runExclusive(
+              async () => {
+                if (watchdogFired || job.stopController.signal.aborted || job.status === "stopped") {
+                  throw new Error("FAST_CANCELLED: cancelled while awaiting Carbon queue");
+                }
+                return runFastGenerateOnce(targetAuthUser);
+              },
+              Math.max(25_000, ctx.deadline - Date.now()),
+            );
+          } catch (carbonErr) {
+            const cMsg = errorMessage(carbonErr);
+            const canFallbackToNeon =
+              !opts.disableCarbonFallback &&
+              !watchdogFired &&
+              !job.stopController.signal.aborted &&
+              !cMsg.includes("NEEDS_LOGIN:") &&
+              !cMsg.includes("QUOTA_LIMITED:") &&
+              !cMsg.includes("FAST_CANCELLED:") &&
+              ctx.deadline - Date.now() >= 25_000;
+            if (!canFallbackToNeon) {
+              throw carbonErr;
+            }
+            const parsedOrphans = extractOrphanMarkers(cMsg);
+            if (parsedOrphans.orphanIds.length > 0 && (ctx.disposable || isNewSessionTurn1)) {
+              await enqueueAndDrainOrphans(
+                parsedOrphans.orphanIds,
+                "carbon_fallback_orphan",
+                parsedOrphans.authUser ?? targetAuthUser,
+              );
+            }
+            job.fallbackReason = "CARBON_TO_NEON_FALLBACK";
+            job.modelDowngraded = true;
+            return runFastGenerateOnce(targetAuthUser, "Neon");
+          }
+        };
+
+        let res = await executeWithCarbonGuard(resolvedAuthUser);
 
         // Reactive downgrade shield: if Gemini silently downgraded an advanced model request,
         // mark the slot degraded immediately and retry once on a healthy eligible slot when unpinned.
@@ -1711,6 +2152,7 @@ export class JobManager {
           normalizeConversationId(res.remoteConversationId ?? res.conversationId ?? "") ?? undefined;
         if ((ctx.disposable || isNewSessionTurn1) && remoteCid) {
           job.remoteConversationId = remoteCid;
+          this.trackJobWal(job, remoteCid, job.authUser);
         }
         if (res.orphanConversationIds && res.orphanConversationIds.length > 0) {
           await enqueueAndDrainOrphans(res.orphanConversationIds, "fast_retry_orphan");
@@ -1733,6 +2175,7 @@ export class JobManager {
               })
               .catch(() => null);
             if (rec) {
+              this.untrackJobWal(job);
               const out = (await this.drainCleanupQueue(new Set([rec.key])).catch(() => new Map())).get(rec.key);
               if (out) job.cleanup = { policy: job.cleanup.policy, ...out };
             }
@@ -1855,10 +2298,12 @@ export class JobManager {
             ...(cursor ? { rpcCursor: cursor } : {}),
             touch: true,
           });
+          this.untrackJobWal(job);
         }
         const suspiciousShort =
           !res.partial && ctx.preparedFiles.length > 0 && isLikelyAsyncKickoffPreamble(markdown);
         if (suspiciousShort) {
+          this.untrackJobWal(job);
           job.suspiciousShortReply = true;
           job.uiBanner =
             "Gemini returned a short kickoff message while processing uploaded files (likely running an async cloud subagent). Remote conversation was preserved instead of auto-deleted—call gemini_get_conversation(conversationId) later to retrieve the completed report, or pass a directory/plain-text bundle instead of .zip.";
@@ -1876,6 +2321,7 @@ export class JobManager {
           } else if (res.temporaryDeleteError && job.remoteConversationId) {
             await this.finalizeJobCleanup(job);
           } else if (temporary && !res.temporaryDeleteError) {
+            this.untrackJobWal(job);
             job.cleanup = { policy: "auto_delete", remoteDeleted: true };
             this.clearDeletedConversation(job);
           } else if (job.remoteConversationId) {
@@ -1931,6 +2377,7 @@ export class JobManager {
               if (rec) keys.add(rec.key);
             }
             const outcomes = keys.size > 0 ? await this.drainCleanupQueue(keys).catch(() => new Map()) : new Map();
+            this.untrackJobWal(job);
             const vals = Array.from(outcomes.values());
             if (vals.length > 0) {
               const allDeleted = vals.every((o) => o.remoteDeleted);
@@ -2080,6 +2527,394 @@ export class JobManager {
     return run;
   }
 
+  private async submitCrossReviewAsk(opts: AskOptions): Promise<{
+    ok: boolean;
+    busy?: boolean;
+    handedOffToAsync?: boolean;
+    note?: string;
+    activeJobId?: string;
+    job?: JobSnapshot;
+    session?: SessionSnapshot;
+  }> {
+    if (opts.isolation === "temporary" && opts.keepInHistory) {
+      throw new Error("Cannot combine isolation='temporary' with keepInHistory=true.");
+    }
+    if (opts.newChat && opts.conversationId) {
+      throw new Error("Cannot combine newChat=true with conversationId.");
+    }
+
+    const startedAt = Date.now();
+    const jobId = `cross_${crypto.randomBytes(6).toString("hex")}`;
+    const totalTimeoutMs = opts.timeoutMs ?? 720_000;
+    const deadline = startedAt + totalTimeoutMs;
+    const crossState: CrossReviewState = {
+      enabled: true,
+      models: ["Carbon", "Neon"],
+      stage: "r1_parallel",
+      r1: { carbon: "running", neon: "running" },
+      r2: { carbon: "pending", neon: "pending" },
+    };
+
+    const job: InternalJobState = {
+      jobId,
+      status: "running",
+      transport: "fast_rpc",
+      requestedModel: "Carbon + Neon (Cross-Review)",
+      crossReview: crossState,
+      crossChildJobIds: new Set<string>(),
+      cleanup: { policy: "auto_delete", remoteDeleted: false },
+      disposable: true,
+      lastClientActivityAt: startedAt,
+      feature: "default",
+      isolation: "temporary",
+      temporaryActive: true,
+      authUser: opts.authUser ?? this.driver.config.authUser,
+      prevUserCount: 0,
+      prevResponseCount: 0,
+      prevLastResponseHtmlLength: 0,
+      turnIndex: 0,
+      startedAt,
+      submittedAt: startedAt,
+      updatedAt: startedAt,
+      progressStage: "cross_r1_parallel",
+      progressTextChars: 0,
+      progressThoughtChars: 0,
+      includeThoughts: Boolean(opts.includeThoughts),
+      includeSources: Boolean(opts.includeSources),
+      hasFiles: Boolean(opts.files && opts.files.length > 0),
+      researchPlanAction: opts.researchPlanAction ?? "auto_confirm",
+      saveToFile: opts.saveToFile,
+      overwriteSaveFile: Boolean(opts.overwriteSaveFile),
+      downloadImagesDir: opts.downloadImagesDir,
+      includeImagesInline: Boolean(opts.includeImagesInline),
+      maxResponseChars: resolveDefaultMaxResponseChars(opts),
+      explicitMaxResponseChars: typeof opts.maxResponseChars === "number",
+      skipAutoCache: opts.skipAutoCache,
+      session: {
+        status: "generating",
+        url: this.driver.config.appUrl,
+        conversationId: null,
+        title: null,
+        currentModel: "Carbon + Neon (Cross-Review)",
+        temporaryActive: true,
+        connectionMode: this.driver.connectionMode,
+      },
+      stopController: new AbortController(),
+      stopPromise: null,
+      pollTail: Promise.resolve(),
+      submitted: true,
+      activeWaiters: 0,
+      consecutiveErrors: 0,
+      lastObservedHash: "",
+      lastObservedLength: 0,
+      stableSince: null,
+      startedStreaming: true,
+      lastBanner: null,
+      bannerSince: null,
+    };
+
+    this.jobs.set(jobId, job);
+    this.activeFastJobIds.add(jobId);
+
+    const configuredSlots = this.slotRouter.getConfiguredCandidates();
+    const carbonAuthUser = opts.authUser ?? (configuredSlots.length >= 2 ? configuredSlots[0] : undefined);
+    const neonAuthUser = opts.authUser ?? (configuredSlots.length >= 2 ? configuredSlots[1] : undefined);
+
+    const runSubAsk = async (
+      label: string,
+      subModel: "Carbon" | "Neon",
+      subPrompt: string,
+      includeFiles: boolean,
+      subTimeoutMs: number,
+      slotOverride?: string,
+    ): Promise<{ ok: boolean; markdown: string; sources: SourceLink[]; error?: string; remoteDeleted?: boolean }> => {
+      if (job.stopController.signal.aborted) {
+        return { ok: false, markdown: "", sources: [], error: `${label}: cancelled` };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining < 15_000) {
+        return { ok: false, markdown: "", sources: [], error: `${label}: insufficient timeout budget` };
+      }
+      const effectiveTimeout = Math.max(15_000, Math.min(subTimeoutMs, remaining));
+      let childId: string | undefined;
+      try {
+        const started = await this.submitAsk({
+          prompt: subPrompt,
+          model: subModel,
+          feature: "default",
+          crossReview: false,
+          wait: false,
+          ...(includeFiles && opts.files && opts.files.length > 0 ? { files: opts.files } : {}),
+          ...(opts.gemId ? { gemId: opts.gemId } : {}),
+          ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
+          ...(slotOverride ? { authUser: slotOverride } : opts.authUser ? { authUser: opts.authUser } : {}),
+          includeThoughts: false,
+          includeSources: Boolean(opts.includeSources),
+          maxResponseChars: 500_000,
+          disableCarbonFallback: subModel === "Carbon",
+          skipAutoCache: true,
+          timeoutMs: effectiveTimeout,
+          onProgress: (p) => {
+            if (isTerminalJobStatus(job.status)) return;
+            job.updatedAt = Date.now();
+            if (typeof p.textChars === "number") {
+              job.progressTextChars = Math.max(job.progressTextChars ?? 0, p.textChars);
+            }
+            if (typeof p.thoughtChars === "number") {
+              job.progressThoughtChars = Math.max(job.progressThoughtChars ?? 0, p.thoughtChars);
+            }
+            opts.onProgress?.({
+              ...p,
+              stage: `${job.progressStage}:${label}:${p.stage}`,
+            });
+          },
+        });
+
+        childId = started.job?.jobId;
+        if (!childId) {
+          return {
+            ok: false,
+            markdown: "",
+            sources: [],
+            error: `${label}: ${started.job?.error ?? started.session?.actionRequired ?? "failed to start"}`,
+          };
+        }
+        job.crossChildJobIds?.add(childId);
+        if (job.stopController.signal.aborted) {
+          await this.stopJob(childId).catch(() => {});
+          return { ok: false, markdown: "", sources: [], error: `${label}: cancelled` };
+        }
+        const childState = this.jobs.get(childId);
+        if (childState?.fastPromise) {
+          await childState.fastPromise;
+        }
+        const finalChild = this.jobs.get(childId);
+        const md = (finalChild?.extracted?.markdown ?? started.job?.response?.markdown ?? "").trim();
+        const sources = finalChild?.extracted?.sources ?? started.job?.response?.sources ?? [];
+        const remoteDeleted = Boolean(finalChild?.cleanup?.remoteDeleted);
+        if ((finalChild?.status === "completed" || md.length > 0) && md.length > 0) {
+          return { ok: true, markdown: md, sources, remoteDeleted };
+        }
+        return {
+          ok: false,
+          markdown: md,
+          sources,
+          remoteDeleted,
+          error: `${label}: ${finalChild?.error ?? finalChild?.status ?? "empty response"}`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          markdown: "",
+          sources: [],
+          error: `${label}: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      } finally {
+        if (childId) job.crossChildJobIds?.delete(childId);
+      }
+    };
+
+    const runPipeline = async (): Promise<{
+      ok: boolean;
+      handedOffToAsync?: boolean;
+      note?: string;
+      job?: JobSnapshot;
+      session?: SessionSnapshot;
+    }> => {
+      const errors: string[] = [];
+      const allSources: SourceLink[] = [];
+      const mergeSources = (srcs: SourceLink[]) => {
+        const seen = new Set(allSources.map((s) => s.url));
+        for (const s of srcs) {
+          if (s.url && !seen.has(s.url)) {
+            seen.add(s.url);
+            allSources.push(s);
+          }
+        }
+      };
+
+      try {
+        // Round 1: Blind Parallel Execution (Carbon High + Neon High)
+        const r1CarbonBudget = Math.min(420_000, Math.max(60_000, Math.floor(totalTimeoutMs * 0.6)));
+        const r1NeonBudget = Math.min(240_000, Math.max(60_000, Math.floor(totalTimeoutMs * 0.5)));
+
+        const [r1CarbonRes, r1NeonRes] = await Promise.all([
+          runSubAsk("r1-carbon", "Carbon", opts.prompt, true, r1CarbonBudget, carbonAuthUser).then((res) => {
+            crossState.r1.carbon = res.ok ? "completed" : "failed";
+            job.updatedAt = Date.now();
+            return res;
+          }),
+          runSubAsk("r1-neon", "Neon", opts.prompt, true, r1NeonBudget, neonAuthUser).then((res) => {
+            crossState.r1.neon = res.ok ? "completed" : "failed";
+            job.updatedAt = Date.now();
+            return res;
+          }),
+        ]);
+
+        if (r1CarbonRes.error) errors.push(r1CarbonRes.error);
+        if (r1NeonRes.error) errors.push(r1NeonRes.error);
+        mergeSources(r1CarbonRes.sources);
+        mergeSources(r1NeonRes.sources);
+
+        let r2CarbonRes: { ok: boolean; markdown: string; sources: SourceLink[]; error?: string; remoteDeleted?: boolean } | null = null;
+        let r2NeonRes: { ok: boolean; markdown: string; sources: SourceLink[]; error?: string; remoteDeleted?: boolean } | null = null;
+
+        // Round 2: Anonymous Mutual Cross-Critique & Refinement (Parallel)
+        const canRunR2 =
+          !job.stopController.signal.aborted &&
+          r1CarbonRes.markdown.length > 0 &&
+          r1NeonRes.markdown.length > 0 &&
+          deadline - Date.now() >= 25_000;
+
+        if (canRunR2) {
+          crossState.stage = "r2_cross";
+          crossState.r2.carbon = "running";
+          crossState.r2.neon = "running";
+          job.progressStage = "cross_r2_parallel";
+          job.updatedAt = Date.now();
+
+          const r2CarbonPrompt = buildCrossCritiquePrompt({
+            originalPrompt: opts.prompt,
+            selfModel: "Carbon",
+            peerModel: "Neon",
+            ownDraft: r1CarbonRes.markdown,
+            peerDraft: r1NeonRes.markdown,
+          });
+          const r2NeonPrompt = buildCrossCritiquePrompt({
+            originalPrompt: opts.prompt,
+            selfModel: "Neon",
+            peerModel: "Carbon",
+            ownDraft: r1NeonRes.markdown,
+            peerDraft: r1CarbonRes.markdown,
+          });
+
+          const r2Remaining = Math.max(25_000, deadline - Date.now());
+          [r2CarbonRes, r2NeonRes] = await Promise.all([
+            runSubAsk("r2-carbon", "Carbon", r2CarbonPrompt, false, Math.min(360_000, r2Remaining), carbonAuthUser).then((res) => {
+              crossState.r2.carbon = res.ok ? "completed" : "failed";
+              job.updatedAt = Date.now();
+              return res;
+            }),
+            runSubAsk("r2-neon", "Neon", r2NeonPrompt, false, Math.min(240_000, r2Remaining), neonAuthUser).then((res) => {
+              crossState.r2.neon = res.ok ? "completed" : "failed";
+              job.updatedAt = Date.now();
+              return res;
+            }),
+          ]);
+
+          if (r2CarbonRes.error) errors.push(r2CarbonRes.error);
+          if (r2NeonRes.error) errors.push(r2NeonRes.error);
+          mergeSources(r2CarbonRes.sources);
+          mergeSources(r2NeonRes.sources);
+        } else {
+          crossState.r2.carbon = "skipped";
+          crossState.r2.neon = "skipped";
+        }
+
+        if (job.stopController.signal.aborted) {
+          job.status = "stopped";
+          crossState.stage = "stopped";
+          job.updatedAt = Date.now();
+          return { ok: false, job: this.formatSnapshot(job), session: job.session };
+        }
+
+        const merged = mergeCrossReviewFinalMarkdown({
+          r1Carbon: r1CarbonRes.markdown,
+          r1Neon: r1NeonRes.markdown,
+          r2Carbon: r2CarbonRes?.markdown,
+          r2Neon: r2NeonRes?.markdown,
+          errors,
+        });
+
+        const childResults = [r1CarbonRes, r1NeonRes, r2CarbonRes, r2NeonRes].filter(Boolean);
+        job.cleanup = {
+          policy: "auto_delete",
+          remoteDeleted: childResults.length > 0 && childResults.every((r) => r?.remoteDeleted !== false),
+        };
+
+        if (!merged.markdown) {
+          job.status = "failed";
+          crossState.stage = "failed";
+          crossState.degradedReason = merged.degradedReason;
+          job.error = merged.degradedReason ?? "Cross-review failed on both Carbon and Neon.";
+          job.session = { ...job.session, status: "error" };
+          job.updatedAt = Date.now();
+          return { ok: false, job: this.formatSnapshot(job), session: job.session };
+        }
+
+        job.extracted = {
+          markdown: merged.markdown,
+          plainText: merged.markdown,
+          codeBlocks: extractCodeBlocksFromMarkdown(merged.markdown),
+          sources: job.includeSources ? allSources : [],
+          images: [],
+        };
+        await this.materializeArtifactsOnce(job);
+        job.status = "completed";
+        crossState.stage = merged.degraded ? "degraded" : "completed";
+        if (merged.degradedReason) crossState.degradedReason = merged.degradedReason;
+        job.progressStage = "completed";
+        job.progressTextChars = merged.markdown.length;
+        job.session = {
+          status: "ready",
+          url: this.driver.config.appUrl,
+          conversationId: null,
+          title: null,
+          currentModel: "Carbon + Neon (Cross-Review)",
+          temporaryActive: true,
+          connectionMode: this.driver.connectionMode,
+        };
+        job.updatedAt = Date.now();
+        return { ok: true, job: this.formatSnapshot(job), session: job.session };
+      } catch (err) {
+        job.status = job.stopController.signal.aborted ? "stopped" : "failed";
+        crossState.stage = job.stopController.signal.aborted ? "stopped" : "failed";
+        job.error = err instanceof Error ? err.message : String(err);
+        job.updatedAt = Date.now();
+        return { ok: false, job: this.formatSnapshot(job), session: job.session };
+      } finally {
+        this.activeFastJobIds.delete(jobId);
+        this.pruneTerminalJobs();
+      }
+    };
+
+    const run = runPipeline();
+    job.fastPromise = run.then(() => {}, () => {});
+
+    if (opts.wait === false) {
+      return {
+        ok: true,
+        job: this.formatSnapshot(job),
+        session: job.session,
+      };
+    }
+
+    const syncWaitCapMs = opts.syncWaitCapMs ?? SYNC_WAIT_SOFT_CAP_MS;
+    if (syncWaitCapMs > 0 && deadline - startedAt > syncWaitCapMs) {
+      let capTimer: NodeJS.Timeout | undefined;
+      const capPromise = new Promise<"soft_handoff">((resolve) => {
+        capTimer = setTimeout(() => resolve("soft_handoff"), syncWaitCapMs);
+        capTimer.unref?.();
+      });
+      const winner = await Promise.race([run, capPromise]);
+      if (capTimer) clearTimeout(capTimer);
+      if (winner === "soft_handoff" && !isTerminalJobStatus(job.status)) {
+        return {
+          ok: true,
+          handedOffToAsync: true,
+          note: `Dual-model cross-review (Carbon + Neon) is still running after ${Math.round(syncWaitCapMs / 1000)}s and was handed off to async mode. Poll with gemini_poll(jobId="${jobId}", waitMs=0).`,
+          job: this.formatSnapshot(job),
+          session: job.session,
+        };
+      }
+      if (winner !== "soft_handoff") {
+        return winner;
+      }
+    }
+
+    return run;
+  }
+
   async submitAsk(opts: AskOptions): Promise<{
     ok: boolean;
     busy?: boolean;
@@ -2090,6 +2925,16 @@ export class JobManager {
     session?: SessionSnapshot;
   }> {
     const feature: GeminiFeature = opts.feature ?? "default";
+    if (
+      opts.crossReview === true &&
+      feature === "default" &&
+      !opts.sessionKey &&
+      !opts.conversationId &&
+      Boolean(this.driver.config?.appUrl?.startsWith("https://gemini.google.com")) &&
+      typeof this.driver.fastGenerate === "function"
+    ) {
+      return this.submitCrossReviewAsk(opts);
+    }
     const hasFiles = Boolean(opts.files && opts.files.length > 0);
     // Gemini App's Temporary Chat does not support Deep Research, Canvas, or DOM file ingestion.
     // Keep temporary eligible for zero-tab fast upload when feature='default' and no sessionKey/conversationId.
@@ -2162,7 +3007,7 @@ export class JobManager {
         !reuseActiveTab &&
         (feature === "default" || feature === "create_image") &&
         !opts.conversationId &&
-        !(opts.wait === false && (opts.downloadImagesDir || opts.includeImagesInline)) &&
+        !(opts.wait === false && feature !== "create_image" && (opts.downloadImagesDir || opts.includeImagesInline)) &&
         sessionEligibleForFast &&
         Boolean(this.driver.config?.appUrl?.startsWith("https://gemini.google.com")) &&
         typeof this.driver.fastGenerate === "function";
@@ -2304,7 +3149,10 @@ export class JobManager {
     }
 
     const jobId = `job_${crypto.randomBytes(6).toString("hex")}`;
-    const tabSlot = !reuseActiveTab && this.driver.supportsTabSlots?.() ? jobId : undefined;
+    const tabSlot =
+      (!reuseActiveTab || Boolean(fastFallbackReason)) && this.driver.supportsTabSlots?.()
+        ? jobId
+        : undefined;
     this.cancelIdleTabClose(tabSlot);
     this.activeDomJobIds.add(jobId);
 
@@ -2342,6 +3190,8 @@ export class JobManager {
       downloadImagesDir: opts.downloadImagesDir,
       includeImagesInline: Boolean(opts.includeImagesInline),
       maxResponseChars: resolveDefaultMaxResponseChars(opts),
+      explicitMaxResponseChars: typeof opts.maxResponseChars === "number",
+      skipAutoCache: opts.skipAutoCache,
       session: {
         status: "disconnected",
         url: "",
@@ -2382,6 +3232,7 @@ export class JobManager {
       return null;
     };
 
+    let submitPromptAttempted = false;
     try {
       const domAuthUser = job.authUser ?? opts.authUser;
       return await this.runInJobSlot(tabSlot, async () => {
@@ -2566,6 +3417,7 @@ export class JobManager {
         const cancelledBeforeSubmit = checkCancelledBeforeSubmit();
         if (cancelledBeforeSubmit) return cancelledBeforeSubmit;
 
+        submitPromptAttempted = true;
         const submitRes = await this.driver.submitPrompt(opts.prompt);
         if (submitRes.gateSnapshot) {
           releasePreSubmit();
@@ -2614,12 +3466,19 @@ export class JobManager {
     } catch (err) {
       if (job.disposable && !job.submitted) {
         await this.runInJobSlot(tabSlot, async () => {
-          const snap = await this.driver.inspectSession({ ensureOpen: false }).catch(() => null);
-          const id = requestedConversationId(snap?.conversationId ?? undefined);
-          if (id && id !== job.previousConversationId) {
-            job.remoteConversationId = id;
-            job.authUser = authUserFromUrl(snap?.url ?? "") ?? job.authUser;
-            await this.finalizeJobCleanup(job);
+          const maxAttempts = submitPromptAttempted ? 4 : 1;
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const snap = await this.driver.inspectSession({ ensureOpen: false }).catch(() => null);
+            const id = requestedConversationId(snap?.conversationId ?? undefined);
+            if (id && id !== job.previousConversationId) {
+              job.remoteConversationId = id;
+              job.authUser = authUserFromUrl(snap?.url ?? "") ?? job.authUser;
+              await this.finalizeJobCleanup(job);
+              break;
+            }
+            if (attempt + 1 < maxAttempts) {
+              await delay(800);
+            }
           }
         }).catch(() => {});
       }
@@ -2631,6 +3490,16 @@ export class JobManager {
     }
   }
 
+  private getPollJob(requestedJobId?: string): InternalJobState {
+    const jobId = requestedJobId ?? this.getActiveJobId() ?? this.getActiveFastJobIds()[0];
+    if (!jobId) {
+      throw new Error("No active jobId found. Specify jobId explicitly or start a new gemini_ask.");
+    }
+    const job = this.jobs.get(jobId);
+    if (!job) throw new Error(`Unknown jobId "${jobId}".`);
+    return job;
+  }
+
   async pollJob(
     requestedJobId: string | undefined,
     opts: {
@@ -2639,23 +3508,17 @@ export class JobManager {
       maxResponseChars?: number;
       timeoutOnDeadline?: boolean;
       internal?: boolean;
+      signal?: AbortSignal;
     } = {},
   ): Promise<JobSnapshot> {
-    const jobId = requestedJobId ?? this.getActiveJobId() ?? this.getActiveFastJobIds()[0] ?? null;
-    if (!jobId) {
-      throw new Error("No active jobId found. Specify jobId explicitly or start a new gemini_ask.");
-    }
-    const job = this.jobs.get(jobId);
-    if (!job) {
-      throw new Error(`Unknown jobId "${jobId}".`);
-    }
+    const job = this.getPollJob(requestedJobId);
     if (!opts.internal) {
       job.lastClientActivityAt = Date.now();
     }
 
     const action = opts.action ?? "poll";
     if (action === "cancel") {
-      return this.stopJob(jobId);
+      return this.stopJob(job.jobId);
     }
 
     if (job.transport === "fast_rpc") {
@@ -2779,8 +3642,8 @@ export class JobManager {
         job.fastPromise = confirmPromise;
       }
       const waitMs = Math.max(0, opts.waitMs ?? 0);
-      if (waitMs > 0 && job.fastPromise && !isTerminalJobStatus(job.status)) {
-        await Promise.race([job.fastPromise, delay(waitMs)]);
+      if (waitMs > 0 && job.fastPromise && !isPollReady(job.status)) {
+        await waitForFastPoll(job.fastPromise, waitMs, opts.signal);
       }
       return this.formatSnapshot(job, opts.maxResponseChars);
     }
@@ -2835,17 +3698,26 @@ export class JobManager {
           if (result) return result;
         }
 
+        let ticks = 0;
         while (true) {
           const currentSignal = job.stopController.signal;
-          const result = await this.withPollLock(job, () =>
-            this.pollJobTick(
+          const result = await this.withPollLock(job, async () => {
+            if (
+              opts.signal?.aborted ||
+              (waitMs > 0 && action === "poll" && isPollReady(job.status) && (job.status !== "gated" || ticks > 0))
+            ) {
+              return this.formatSnapshot(job, opts.maxResponseChars);
+            }
+            ticks += 1;
+            return this.pollJobTick(
               job,
               action,
               deadline,
               waitMs,
               opts.maxResponseChars,
               Boolean(opts.timeoutOnDeadline),
-            ));
+            );
+          });
           if (result) return result;
           if (job.drCloudDetached) {
             return this.formatSnapshot(job, opts.maxResponseChars);
@@ -2857,7 +3729,7 @@ export class JobManager {
               ? (age < 15_000 ? 600 : 1_800)
               : (age < 10_000 ? 300 : age < 45_000 ? 600 : 1_200);
           const delayMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
-          await sleepForPoll(delayMs, currentSignal);
+          await sleepForPoll(delayMs, opts.signal ?? currentSignal);
         }
       } finally {
         if (waitMs > 0) {
@@ -2866,10 +3738,10 @@ export class JobManager {
       }
     });
 
-    if (job.drCloudDetached && !isTerminalJobStatus(job.status)) {
+    if (job.drCloudDetached && !isPollReady(job.status)) {
       const remainingWait = Math.max(0, deadline - Date.now());
       if (remainingWait > 0 && job.fastPromise) {
-        await Promise.race([job.fastPromise, delay(remainingWait)]);
+        await waitForFastPoll(job.fastPromise, remainingWait, opts.signal);
       }
       return this.formatSnapshot(job, opts.maxResponseChars);
     }
@@ -3443,28 +4315,96 @@ export class JobManager {
   }
 
   async pollJobs(
-    jobIds: readonly string[],
-    opts: { waitMs?: number; maxResponseChars?: number } = {},
+    jobIds: readonly string[] | undefined,
+    opts: { waitMs?: number; maxResponseChars?: number; signal?: AbortSignal } = {},
   ): Promise<JobSnapshot[]> {
-    const uniqueIds = Array.from(new Set(jobIds.map((id) => id.trim()).filter(Boolean)));
+    const jobs = jobIds === undefined
+      ? [this.getPollJob()]
+      : Array.from(new Set(jobIds.map((id) => id.trim()).filter(Boolean)), (id) => this.getPollJob(id));
     const waitMs = Math.max(0, opts.waitMs ?? 0);
-    if (waitMs > 0) {
-      const pendingFastPromises: Promise<unknown>[] = [];
-      for (const id of uniqueIds) {
-        const job = this.jobs.get(id);
-        if (job?.transport === "fast_rpc" && job.fastPromise && !isTerminalJobStatus(job.status) && job.status !== "timed_out") {
-          pendingFastPromises.push(job.fastPromise);
-        }
-      }
-      if (pendingFastPromises.length > 0) {
-        await Promise.race([...pendingFastPromises, delay(waitMs)]);
+    const now = Date.now();
+    for (const job of jobs) job.lastClientActivityAt = now;
+    const hasAlreadyReady = jobs.some((job) => isPollReady(job.status) && job.status !== "gated");
+    if (waitMs > 0 && jobs.length > 0 && !opts.signal?.aborted && !hasAlreadyReady) {
+      const wait = new AbortController();
+      const cancelWait = () => wait.abort();
+      opts.signal?.addEventListener("abort", cancelWait, { once: true });
+      const deadline = sleepForPoll(waitMs, wait.signal);
+      try {
+        const polls = jobs.map((job) =>
+          this.pollJob(job.jobId, { ...opts, signal: wait.signal })
+            .then((snapshot) => (isPollReady(snapshot.status) ? undefined : deadline)),
+        );
+        for (const p of polls) void p.catch(() => {});
+        await Promise.race([deadline, ...polls]);
+      } finally {
+        cancelWait();
+        opts.signal?.removeEventListener("abort", cancelWait);
       }
     }
-    const results: JobSnapshot[] = [];
-    for (const id of uniqueIds) {
-      results.push(await this.pollJob(id, { action: "poll", waitMs: 0, maxResponseChars: opts.maxResponseChars }));
+    const snapshots: JobSnapshot[] = [];
+    for (const job of jobs) {
+      if (job.transport !== "fast_rpc" && !isTerminalJobStatus(job.status) && !opts.signal?.aborted) {
+        snapshots.push(
+          await this.pollJob(job.jobId, {
+            action: "poll",
+            waitMs: 0,
+            maxResponseChars: opts.maxResponseChars,
+            signal: opts.signal,
+          }),
+        );
+      } else {
+        snapshots.push(this.formatSnapshot(job, opts.maxResponseChars));
+      }
     }
-    return results;
+    return snapshots;
+  }
+
+  async waitForJobs(
+    jobIds: readonly string[],
+    opts: { timeoutMs?: number; maxResponseChars?: number; signal?: AbortSignal } = {},
+  ): Promise<{ allSettled: boolean; jobs: JobSnapshot[] }> {
+    const uniqueIds = Array.from(new Set(jobIds.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) {
+      throw new Error("At least one valid jobId is required.");
+    }
+    const jobs = uniqueIds.map((id) => this.getPollJob(id));
+    const timeoutMs = Math.max(1_000, Math.min(900_000, Math.floor(opts.timeoutMs ?? 480_000)));
+    const now = Date.now();
+    for (const job of jobs) job.lastClientActivityAt = now;
+
+    const needsWait = jobs.some((job) => !isPollReady(job.status));
+    if (needsWait && !opts.signal?.aborted) {
+      const waitCtrl = new AbortController();
+      const onParentAbort = () => waitCtrl.abort();
+      opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+      const timer = sleepForPoll(timeoutMs, waitCtrl.signal);
+      try {
+        const waiters = jobs.map((job) => {
+          if (isPollReady(job.status)) return Promise.resolve();
+          if (job.transport === "fast_rpc" && job.fastPromise) {
+            return job.fastPromise.catch(() => {});
+          }
+          return this.pollJob(job.jobId, {
+            action: "poll",
+            waitMs: timeoutMs,
+            maxResponseChars: opts.maxResponseChars,
+            signal: waitCtrl.signal,
+          }).then(
+            () => {},
+            () => {},
+          );
+        });
+        await Promise.race([Promise.all(waiters), timer]);
+      } finally {
+        waitCtrl.abort();
+        opts.signal?.removeEventListener("abort", onParentAbort);
+      }
+    }
+
+    const snapshots = jobs.map((job) => this.formatSnapshot(job, opts.maxResponseChars));
+    const allSettled = snapshots.every((snap) => isPollReady(snap.status));
+    return { allSettled, jobs: snapshots };
   }
 
   async stopJob(requestedJobId?: string): Promise<JobSnapshot> {
@@ -3506,6 +4446,10 @@ export class JobManager {
 
     if (job.transport === "fast_rpc") {
       job.stopController.abort();
+      if (job.crossChildJobIds && job.crossChildJobIds.size > 0) {
+        const childIds = Array.from(job.crossChildJobIds);
+        await Promise.all(childIds.map((cid) => this.stopJob(cid).catch(() => {})));
+      }
       await this.driver.cancelFastGenerate?.(job.jobId).catch(() => false);
       if (job.fastPromise) {
         await Promise.race([job.fastPromise, delay(6_000)]);
@@ -3531,6 +4475,7 @@ export class JobManager {
           })
           .catch(() => null);
         if (rec) {
+          this.untrackJobWal(job);
           const out = (await this.drainCleanupQueue(new Set([rec.key])).catch(() => new Map())).get(rec.key);
           if (out) job.cleanup = { policy: job.cleanup.policy, ...out };
         }

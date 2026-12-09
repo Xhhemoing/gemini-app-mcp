@@ -89,10 +89,59 @@ const PACK_IGNORED_DIRS = new Set([
   ".turbo",
   ".idea",
   ".vscode",
+  ".taro",
+  ".swc",
 ]);
+
+const PACK_IGNORED_FILES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "Cargo.lock",
+  "poetry.lock",
+  "uv.lock",
+  "composer.lock",
+  "Gemfile.lock",
+]);
+
+const PACK_IGNORED_EXT_RE = /\.(?:min\.js|min\.css|map|snap|wasm|ico|ttf|woff|woff2|eot|pyc|pyo|exe|dll|so|dylib|sqlite|db)$/i;
 
 const PACK_SECRET_FILE_RE =
   /^(?:\.env.*|\.npmrc|\.pypirc|\.netrc|auth\.json|bridge\.json|local-config\.json|id_rsa(?:\..*)?|id_ed25519(?:\..*)?)$|\.(?:pem|key|p12|pfx|jks|keystore)$|(?:secret|credential|cookie)/i;
+
+function loadSimpleGitignoreMatcher(rootAbs: string): Promise<(rel: string, isDir: boolean) => boolean> {
+  return fs
+    .readFile(path.join(rootAbs, ".gitignore"), "utf8")
+    .then((raw) => {
+      const dirNames = new Set<string>();
+      const exactPaths = new Set<string>();
+      const extSuffixes: string[] = [];
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
+        const clean = trimmed.replace(/^\/+/, "");
+        if (clean.endsWith("/")) {
+          const d = clean.slice(0, -1);
+          if (d && !d.includes("*")) dirNames.add(d);
+        } else if (clean.startsWith("*.")) {
+          const suf = clean.slice(1).toLowerCase();
+          if (suf.length > 1 && !suf.includes("*")) extSuffixes.push(suf);
+        } else if (!clean.includes("*")) {
+          exactPaths.add(clean);
+        }
+      }
+      return (rel: string, isDir: boolean) => {
+        const base = path.posix.basename(rel);
+        if (isDir && (dirNames.has(base) || dirNames.has(rel) || exactPaths.has(rel))) return true;
+        if (exactPaths.has(rel) || exactPaths.has(base)) return true;
+        const lower = base.toLowerCase();
+        return extSuffixes.some((suf) => lower.endsWith(suf));
+      };
+    })
+    .catch(() => () => false);
+}
 
 const MAX_PACK_DEPTH = 6;
 const MAX_PACK_FILES = 200;
@@ -109,20 +158,23 @@ function isLikelyBinaryBuffer(buf: Buffer): boolean {
 
 export async function packDirectoryToTextBundle(
   dirPath: string,
+  options: { maxBundleBytes?: number } = {},
 ): Promise<{ name: string; buffer: Buffer; includedFiles: number; skippedFiles: number }> {
   const rootAbs = path.resolve(dirPath);
+  const maxBytes = options.maxBundleBytes ?? MAX_PACK_BUNDLE_BYTES;
+  const isGitIgnored = await loadSimpleGitignoreMatcher(rootAbs);
   const included: Array<{ rel: string; text: string }> = [];
   let totalBytes = 0;
   let skippedFiles = 0;
 
   async function walk(currentDir: string, depth: number): Promise<void> {
-    if (depth > MAX_PACK_DEPTH || included.length >= MAX_PACK_FILES || totalBytes >= MAX_PACK_BUNDLE_BYTES) {
+    if (depth > MAX_PACK_DEPTH || included.length >= MAX_PACK_FILES || totalBytes >= maxBytes) {
       return;
     }
     const entries = await fs.readdir(currentDir, { withFileTypes: true }).catch(() => []);
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (included.length >= MAX_PACK_FILES || totalBytes >= MAX_PACK_BUNDLE_BYTES) {
+      if (included.length >= MAX_PACK_FILES || totalBytes >= maxBytes) {
         skippedFiles++;
         continue;
       }
@@ -131,13 +183,19 @@ export async function packDirectoryToTextBundle(
         skippedFiles++;
         continue;
       }
+      const rel = path.relative(rootAbs, fullPath).replace(/\\/g, "/");
       if (entry.isDirectory()) {
-        if (PACK_IGNORED_DIRS.has(entry.name)) continue;
+        if (PACK_IGNORED_DIRS.has(entry.name) || isGitIgnored(rel, true)) continue;
         await walk(fullPath, depth + 1);
         continue;
       }
       if (!entry.isFile()) continue;
-      if (PACK_SECRET_FILE_RE.test(entry.name)) {
+      if (
+        PACK_SECRET_FILE_RE.test(entry.name) ||
+        PACK_IGNORED_FILES.has(entry.name) ||
+        PACK_IGNORED_EXT_RE.test(entry.name) ||
+        isGitIgnored(rel, false)
+      ) {
         skippedFiles++;
         continue;
       }
@@ -151,11 +209,10 @@ export async function packDirectoryToTextBundle(
         skippedFiles++;
         continue;
       }
-      if (totalBytes + buf.byteLength > MAX_PACK_BUNDLE_BYTES) {
+      if (totalBytes + buf.byteLength > maxBytes) {
         skippedFiles++;
         continue;
       }
-      const rel = path.relative(rootAbs, fullPath).replace(/\\/g, "/");
       included.push({ rel, text: buf.toString("utf8") });
       totalBytes += buf.byteLength;
     }
@@ -533,4 +590,95 @@ export function truncateMarkdown(
     truncated: true,
     totalChars,
   };
+}
+
+export function extractMarkdownH2Outline(markdown: string, maxHeadings = 12): string[] {
+  const headings: string[] = [];
+  let inFence = false;
+  for (const line of markdown.split(/\r?\n/)) {
+    if (/^[ \t]{0,3}(?:`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const m = line.match(/^(#{1,3})\s+(.+?)\s*#*$/);
+    if (!m) continue;
+    const clean = m[2].trim();
+    if (clean) {
+      headings.push(`${m[1]} ${clean}`);
+      if (headings.length >= maxHeadings) break;
+    }
+  }
+  return headings;
+}
+
+const DATA_IMAGE_URI_RE = /data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]{64,})/gi;
+
+export async function stripInlineDataImageBase64(
+  markdown: string,
+  outDir: string,
+  jobId: string,
+  options: { outputRoot?: string } = {},
+): Promise<{ markdown: string; savedImages: SavedImageArtifact[] }> {
+  if (!markdown || !markdown.includes("data:image/")) {
+    return { markdown, savedImages: [] };
+  }
+  const matches = Array.from(markdown.matchAll(DATA_IMAGE_URI_RE));
+  if (matches.length === 0) {
+    return { markdown, savedImages: [] };
+  }
+  const safeDir = validateSafeOutputPath(outDir, {
+    outputRoot: options.outputRoot,
+    isDirectory: true,
+  });
+  await fs.mkdir(safeDir, { recursive: true });
+  const slug = sanitizeFileSlug(jobId);
+  const savedImages: SavedImageArtifact[] = [];
+  let result = "";
+  let cursor = 0;
+  let seq = 0;
+
+  for (const match of matches) {
+    const start = match.index ?? 0;
+    const full = match[0];
+    result += markdown.slice(cursor, start);
+    cursor = start + full.length;
+
+    const rawB64 = match[2].replace(/\s+/g, "");
+    const buf = Buffer.from(rawB64, "base64");
+    const detected = buf.byteLength <= MAX_SINGLE_IMAGE_BYTES ? detectImageFormatFromBytes(buf) : null;
+    if (!detected) {
+      result += "[stripped-invalid-inline-data-image]";
+      continue;
+    }
+    seq += 1;
+    let filePath = path.join(safeDir, `${slug}-embedded-${seq}${detected.ext}`);
+    let written = false;
+    for (let suffix = 0; suffix < 50; suffix++) {
+      const candidate =
+        suffix === 0 ? filePath : path.join(safeDir, `${slug}-embedded-${seq}-${suffix}${detected.ext}`);
+      try {
+        await fs.writeFile(candidate, buf, { flag: "wx" });
+        filePath = candidate;
+        written = true;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+    }
+    if (written) {
+      savedImages.push({
+        path: filePath,
+        mimeType: detected.mimeType,
+        bytes: buf.byteLength,
+        width: 0,
+        height: 0,
+      });
+      result += filePath;
+    } else {
+      result += "[stripped-inline-data-image]";
+    }
+  }
+  result += markdown.slice(cursor);
+  return { markdown: result, savedImages };
 }

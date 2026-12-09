@@ -2,14 +2,14 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadOrCreateBridgeToken } from "../dist/extension/bridge.js";
+import { loadOrCreateBridgeConfig } from "../dist/extension/bridge.js";
 import { getAppDataDir } from "../dist/config.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
-const rawPort = (process.env.GEMINI_EXTENSION_PORT || "17321").trim();
-const port = Number.parseInt(rawPort, 10);
-if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+const rawPort = (process.env.GEMINI_EXTENSION_PORT || "").trim();
+const port = rawPort ? Number.parseInt(rawPort, 10) : undefined;
+if (port !== undefined && (!Number.isInteger(port) || port < 1024 || port > 65535)) {
   throw new Error(`Invalid GEMINI_EXTENSION_PORT "${rawPort}". Expected integer 1024..65535.`);
 }
 const authUser = (process.env.GEMINI_AUTH_USER || "").trim();
@@ -36,23 +36,18 @@ for (const slot of authUserPool) {
 async function main() {
   const appDataDir = getAppDataDir(process.env, process.platform);
   const bridgePath = path.join(appDataDir, "bridge.json");
-  const { token, configPath, created } = await loadOrCreateBridgeToken(bridgePath, undefined, port);
-
-  const bridgeConfig = JSON.parse(await fs.readFile(bridgePath, "utf8"));
-  bridgeConfig.port = port;
-  bridgeConfig.authUser = authUser || (bridgeConfig.authUser ?? "");
-  bridgeConfig.authUserPool = authUserPool.length > 0 ? authUserPool : (bridgeConfig.authUserPool ?? []);
-  await fs.writeFile(bridgePath, JSON.stringify(bridgeConfig, null, 2) + "\n", {
-    encoding: "utf8",
-    mode: 0o600,
+  const { config, configPath, created } = await loadOrCreateBridgeConfig(bridgePath, {
+    port,
+    authUser: authUser || undefined,
+    authUserPool: authUserPool.length > 0 ? authUserPool : undefined,
   });
 
   const localConfigPath = path.join(rootDir, "extension", "local-config.json");
   const localConfig = {
     enabled: true,
-    port,
-    token,
-    authUser: bridgeConfig.authUser,
+    port: config.port,
+    token: config.token,
+    authUser: config.authUser,
   };
   await fs.writeFile(localConfigPath, JSON.stringify(localConfig, null, 2) + "\n", {
     encoding: "utf8",
@@ -61,13 +56,6 @@ async function main() {
 
   const entryPath = path.join(rootDir, "dist", "index.js").replace(/\\/g, "/");
   const extensionDir = path.join(rootDir, "extension");
-  const mcpEnv = {
-    ...(port !== 17321 ? { GEMINI_EXTENSION_PORT: String(port) } : {}),
-    ...(bridgeConfig.authUser ? { GEMINI_AUTH_USER: bridgeConfig.authUser } : {}),
-    ...(bridgeConfig.authUserPool.length > 0
-      ? { GEMINI_AUTH_USER_POOL: String(bridgeConfig.authUserPool) }
-      : {}),
-  };
 
   console.log("=== gemini-app-mcp Setup Complete ===");
   console.log(`Bridge token (${created ? "newly generated" : "reused"}): ${configPath}`);
@@ -85,7 +73,6 @@ async function main() {
           "gemini-app": {
             command: "node",
             args: [entryPath, "--connect"],
-            ...(Object.keys(mcpEnv).length > 0 ? { env: mcpEnv } : {}),
           },
         },
       },

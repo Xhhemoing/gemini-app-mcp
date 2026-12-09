@@ -7,7 +7,8 @@ import path from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import { ExtensionBridgeServer } from "../src/extension/bridge.js";
+import { loadConfig } from "../src/config.js";
+import { ExtensionBridgeServer, loadOrCreateBridgeConfig, loadOrCreateBridgeToken } from "../src/extension/bridge.js";
 import { createLogger } from "../src/logger.js";
 
 function hmacHex(secret: string, msg: string): string {
@@ -66,6 +67,34 @@ describe("ExtensionBridgeServer security & lifecycle", () => {
       const fn = cleanups.pop()!;
       await fn().catch(() => {});
     }
+  });
+
+  it("persists setup fields together and reads the saved port unless overridden", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-bridge-config-test-"));
+    cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }));
+    const configPath = path.join(tempDir, "bridge.json");
+    const [initial, startup] = await Promise.all([
+      loadOrCreateBridgeConfig(configPath, { port: 17_322, authUser: "1", authUserPool: ["1", "2"] }),
+      loadOrCreateBridgeToken(configPath),
+    ]);
+    expect(startup.token).toBe(initial.config.token);
+    expect([initial.created, startup.created].filter(Boolean)).toHaveLength(1);
+
+    const updated = await loadOrCreateBridgeToken(configPath, undefined, 17_323);
+    expect(updated).toMatchObject({ token: initial.config.token, created: false });
+    const saved = JSON.parse(await fs.readFile(configPath, "utf8"));
+    expect(saved).toEqual({ ...initial.config, port: 17_323 });
+    expect(saved).toMatchObject({ port: 17_323, authUser: "1", authUserPool: ["1", "2"] });
+
+    const env = { GEMINI_BRIDGE_CONFIG_PATH: configPath };
+    expect(loadConfig([], env)).toMatchObject({
+      extensionPort: 17_323,
+      authUser: "1",
+      authUserPool: ["1", "2"],
+    });
+    expect(loadConfig([], { ...env, GEMINI_EXTENSION_PORT: "17324" }).extensionPort).toBe(17_324);
+    expect(loadConfig(["--extension-port", "17325"], env).extensionPort).toBe(17_325);
+    expect(await fs.readdir(tempDir)).toEqual(["bridge.json"]);
   });
 
   it("enforces Origin/path checks, mutual HMAC auth, single client, RPC roundtrip, and disconnect cleanup", async () => {
@@ -204,6 +233,33 @@ describe("ExtensionBridgeServer security & lifecycle", () => {
     client1.close();
     await expect(inflight).rejects.toThrow(/disconnected/i);
     expect(bridge.isClientConnected()).toBe(false);
+  });
+
+  it("cancels a silent generation at its hard deadline when it precedes the idle timeout", async () => {
+    const token = crypto.randomBytes(32).toString("hex");
+    const extensionId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const bridge = new ExtensionBridgeServer(
+      { port: 0, token, extensionId, bridgeConfigPath: "unused" },
+      createLogger(false),
+    );
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+    const client = await connectAuthenticatedClient(bridge.port, token, `chrome-extension://${extensionId}`);
+    cleanups.push(async () => client.close());
+
+    const cancellation = new Promise<unknown>((resolve) => {
+      client.on("message", (raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.method === "cancel_fast_generate") resolve(message);
+      });
+    });
+    await expect(
+      bridge.callRpc("fast_generate", { jobId: "silent-job" }, 1_000, { hardTimeoutMs: 50 }),
+    ).rejects.toThrow(/timed out after 50ms/);
+    await expect(cancellation).resolves.toMatchObject({
+      method: "cancel_fast_generate",
+      params: { jobId: "silent-job" },
+    });
   });
 
   it("releases the port with an idle HTTP connection and an open SSE response", async () => {

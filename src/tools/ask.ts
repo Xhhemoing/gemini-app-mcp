@@ -1,6 +1,7 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { extractCanonicalConversationId } from "../core/cleanup-queue.js";
+import { resolveCrossReviewEnabled } from "../core/cross-review.js";
 import type { JobManager } from "../core/job-manager.js";
 import type { SessionStore } from "../core/session-store.js";
 import type { GeminiDriver } from "../drivers/types.js";
@@ -41,7 +42,17 @@ const ASK_INPUT = {
     .string()
     .min(1)
     .optional()
-    .describe("Model tier: defaults to 'Carbon' with high thinking (420s default timeout; avoid 'Hydrogen'). Use 'Neon' for fast/multimodal tasks (also high thinking by default), or fire parallel 'Carbon' + 'Neon' asks for dual-perspective research. Append '-medium' or '-low' only to lower thinking effort."),
+    .describe("Optional model override. Omit `model` (recommended default) to automatically run Dual-Model Cross-Review (Carbon High + Neon High R1 blind parallel -> R2 mutual cross-critique & synthesis) in a single call. Pass an explicit single model ('Neon' or 'Carbon') or crossReview=false ONLY for trivial 1-line lookups, image generation, or multi-turn sessionKey chats. Avoid 'Hydrogen'."),
+  crossReview: z
+    .boolean()
+    .optional()
+    .describe("Dual-Model Cross-Review (Carbon High + Neon High blind parallel R1 -> mutual cross-critique R2 -> converged output). Auto-enabled by default when feature='default', model is omitted (or 'Auto'), and no sessionKey/conversationId is set. Set false to force single-model."),
+  preset: z
+    .enum(["vision_audit", "security_audit", "arch_decision"])
+    .optional()
+    .describe(
+      "Optional high-signal preset: 'vision_audit' runs fast single-pass Neon visual defect triage (30-45s, zero fluff, ideal for >=2 UI screenshots); 'security_audit' runs dual-model Carbon+Neon P0/P1 exploit/race/auth review; 'arch_decision' runs dual-model verdict + tradeoff + No-Gos synthesis.",
+    ),
   gemId: z
     .string()
     .min(1)
@@ -63,7 +74,7 @@ const ASK_INPUT = {
     .string()
     .regex(/^\d+$/)
     .optional()
-    .describe("Google multi-account slot index (e.g. '1')."),
+    .describe("INTERNAL/DEBUG ONLY: omit this parameter so the daemon's automatic multi-account pool failover works cleanly."),
   wait: z
     .boolean()
     .default(true)
@@ -104,7 +115,7 @@ const ASK_INPUT = {
     .min(200)
     .max(500_000)
     .optional()
-    .describe("Max inline Markdown chars (default 12000, or 2500 preview when saveToFile is set; full untruncated report is always written to saveToFile)."),
+    .describe("Max inline Markdown chars. When omitted and response exceeds 2000 chars, full untruncated Markdown is auto-saved to local cache (or saveToFile) and a compact outline+preview (<=2000 chars) is returned to protect paid context."),
   timeoutMs: z
     .number()
     .int()
@@ -125,7 +136,7 @@ const POLL_INPUT = {
     .min(1)
     .max(10)
     .optional()
-    .describe("Optional batch of jobIds to poll concurrently in one call (waits up to waitMs for the first to finish and returns all snapshots)."),
+    .describe("Poll several jobs together. Return all snapshots when any job finishes or awaits plan confirmation."),
   action: z
     .enum(["poll", "confirm_research_plan", "cancel"])
     .default("poll")
@@ -139,8 +150,8 @@ const POLL_INPUT = {
     .int()
     .min(0)
     .max(120_000)
-    .default(0)
-    .describe("Bounded wait ms (0 = immediate snapshot; prefer 0 when polling multiple jobs concurrently)."),
+    .default(25_000)
+    .describe("Milliseconds to wait for a result or research plan (default 25000). Use 0 for an immediate snapshot."),
   maxResponseChars: z
     .number()
     .int()
@@ -166,6 +177,11 @@ const SESSIONS_INPUT = {
     .min(1)
     .optional()
     .describe("Conversation ID (for action='bind')."),
+  authUser: z
+    .string()
+    .regex(/^\d+$/)
+    .optional()
+    .describe("Google multi-account slot for bind. Defaults to the URL or stored session slot."),
   deleteRemote: z
     .boolean()
     .default(true)
@@ -173,6 +189,19 @@ const SESSIONS_INPUT = {
       "Also delete the remote Gemini Web conversation(s) for MCP-owned sessions on action='delete'|'clear' (user-bound chats are never deleted remotely).",
     ),
 };
+
+function createProgressNotifier(extra: Parameters<ToolCallback>[0]) {
+  const progressToken = extra._meta?.progressToken;
+  if (progressToken === undefined) return undefined;
+  let step = 0;
+  return (message: string) => {
+    if (extra.signal.aborted) return;
+    void extra.sendNotification({
+      method: "notifications/progress",
+      params: { progressToken, progress: ++step, message },
+    }).catch(() => {});
+  };
+}
 
 export function registerAskTools(
   server: McpServer,
@@ -185,7 +214,7 @@ export function registerAskTools(
     {
       title: "Ask Gemini App",
       description:
-        "Unlimited-quota, zero-API-cost Gemini Web (1M+ context, autonomous multi-step Google Search & Deep Research sub-agent planning, cloud Python/data sandbox). Consolidate related questions & packed files/directories into one comprehensive call (or reuse one sessionKey) instead of spamming fragmented chats. One-shot calls auto-clean remote history; includeSources defaults to false.",
+        "Unlimited-quota, zero-API-cost Gemini Web (1M+ context, Google Search, Deep Research, cloud Python/data sandbox). By default (when `model` is omitted on standard one-shot asks), automatically runs Dual-Model Cross-Review: Carbon (High) + Neon (High) execute the task independently in parallel (R1), then mutually cross-critique & refine each other's drafts (R2) to deliver one converged result. Pass `crossReview: false` or an explicit single `model` only for trivial lookups, image generation, or multi-turn `sessionKey`. Auto-cleans remote history; includeSources defaults to false.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -195,31 +224,48 @@ export function registerAskTools(
     },
     async (args, extra) => {
       try {
-        const progressToken = extra?._meta?.progressToken;
-        let progressStep = 0;
-        const onProgress =
-          progressToken !== undefined && typeof extra?.sendNotification === "function"
-            ? (p: { stage: string; textChars?: number; thoughtChars?: number; elapsedMs?: number }) => {
-                progressStep += 1;
-                const detail =
-                  p.stage === "streaming"
-                    ? `streaming (${p.textChars ?? 0} chars)`
-                    : p.stage === "thinking"
-                      ? `thinking (${p.thoughtChars ?? 0} chars)`
-                      : p.stage;
-                void extra
-                  .sendNotification({
-                    method: "notifications/progress",
-                    params: {
-                      progressToken,
-                      progress: progressStep,
-                      message: `Gemini ${detail}`,
-                    },
-                  })
-                  .catch(() => {});
-              }
-            : undefined;
-        const result = await jobManager.submitAsk({ ...args, ...(onProgress ? { onProgress } : {}) });
+        const notify = createProgressNotifier(extra);
+        const onProgress = notify
+          ? (p: { stage: string; textChars?: number; thoughtChars?: number }) => {
+              const detail =
+                p.stage === "streaming"
+                  ? `streaming (${p.textChars ?? 0} chars)`
+                  : p.stage === "thinking"
+                    ? `thinking (${p.thoughtChars ?? 0} chars)`
+                    : p.stage;
+              notify(`Gemini ${detail}`);
+            }
+          : undefined;
+        const presetPromptPrefix =
+          args.preset === "vision_audit"
+            ? "[PRESET: VISION_AUDIT] Act as a ruthless UI/UX pixel & visual critic. Inspect every attached image and output ONLY a compact Markdown table of real defects across 5 checks (Contrast/Readability, Clipping/Overflow, Hierarchy/Clutter, 390px Mobile Ergonomics, Action Clarity) + top 3 surgical fixes. Zero praise, zero filler, <=800 words.\n\n"
+            : args.preset === "security_audit"
+              ? "[PRESET: SECURITY_AUDIT] Act as a red-team security & concurrency auditor. Report ONLY concrete, triggerable P0/P1 defects (correctness, race conditions, auth/permission bypass, data corruption, secret leaks, resource leaks) with exact file:line and minimal patch. Zero style nits, zero hypothetical defense bloat.\n\n"
+              : args.preset === "arch_decision"
+                ? "[PRESET: ARCH_DECISION] Act as a first-principles staff architect. Start with a 3-sentence executive verdict, followed by a concise Tradeoff Matrix and explicit No-Gos (what NOT to build). Zero fluff, zero boilerplate.\n\n"
+                : "";
+        const presetModel =
+          args.preset === "vision_audit" && !args.model ? "Neon" : args.model;
+        const presetCrossReview =
+          args.preset === "vision_audit"
+            ? (args.crossReview ?? false)
+            : args.preset === "security_audit" || args.preset === "arch_decision"
+              ? (args.crossReview ?? true)
+              : args.crossReview;
+        const effectiveCrossReview = resolveCrossReviewEnabled({
+          crossReview: presetCrossReview,
+          feature: args.feature,
+          model: presetModel,
+          sessionKey: args.sessionKey,
+          conversationId: args.conversationId,
+        });
+        const result = await jobManager.submitAsk({
+          ...args,
+          prompt: presetPromptPrefix ? `${presetPromptPrefix}${args.prompt}` : args.prompt,
+          model: presetModel,
+          crossReview: effectiveCrossReview,
+          ...(onProgress ? { onProgress } : {}),
+        });
         const extraBlocks: McpContentBlock[] = [];
         if (result.job?.response?.inlineImages) {
           for (const img of result.job.response.inlineImages) {
@@ -269,7 +315,7 @@ export function registerAskTools(
     {
       title: "Poll Or Drive Async Gemini Job",
       description:
-        "Inspect progress of an active/async Gemini task (e.g. Deep Research or wait=false ask), optionally confirm a proposed Deep Research plan, wait up to waitMs for completion, or cancel cleanly.",
+        "Wait up to 25 seconds by default for any polled job to finish or await research plan confirmation, with progress keepalives when requested. Use waitMs=0 for an immediate snapshot. Also confirms research plans or cancels a job.",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -277,16 +323,19 @@ export function registerAskTools(
       },
       inputSchema: POLL_INPUT,
     },
-    async ({ jobId, jobIds, action, cancel, waitMs, maxResponseChars }) => {
+    async ({ jobId, jobIds, action, cancel, waitMs, maxResponseChars }, extra) => {
+      const effectiveAction = cancel === true ? "cancel" : action;
+      const notify = waitMs > 0 && effectiveAction !== "cancel" ? createProgressNotifier(extra) : undefined;
+      const keepalive = notify ? setInterval(() => notify("Gemini poll still waiting"), 5_000) : undefined;
+      const pollOptions = { waitMs, maxResponseChars, signal: extra.signal };
       try {
-        const effectiveAction = cancel === true ? "cancel" : action;
         if (jobIds && jobIds.length > 0) {
           if (effectiveAction !== "poll") {
             return errorToolResult(
               "jobIds is only supported with action='poll'; pass a single jobId for cancel or confirm_research_plan.",
             );
           }
-          const snapshots = await jobManager.pollJobs(jobIds, { waitMs, maxResponseChars });
+          const snapshots = await jobManager.pollJobs(jobIds, pollOptions);
           const sanitizedJobs = snapshots.map((snap) => ({
             ...snap,
             ...(snap.response ? { response: { ...snap.response, inlineImages: undefined } } : {}),
@@ -301,11 +350,10 @@ export function registerAskTools(
             jobs: sanitizedJobs,
           });
         }
-        const snapshot = await jobManager.pollJob(jobId, {
-          action: effectiveAction,
-          waitMs,
-          maxResponseChars,
-        });
+        const snapshot = effectiveAction === "poll"
+          ? (await jobManager.pollJobs(jobId === undefined ? undefined : [jobId], pollOptions))[0]
+          : await jobManager.pollJob(jobId, { ...pollOptions, action: effectiveAction });
+        if (!snapshot) return errorToolResult("A valid jobId is required.");
 
         const extraBlocks: McpContentBlock[] = [];
         if (snapshot.response?.inlineImages) {
@@ -342,6 +390,8 @@ export function registerAskTools(
         );
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));
+      } finally {
+        clearInterval(keepalive);
       }
     },
   );
@@ -359,7 +409,7 @@ export function registerAskTools(
       },
       inputSchema: SESSIONS_INPUT,
     },
-    async ({ action, sessionKey, conversationId, deleteRemote }) => {
+    async ({ action, sessionKey, conversationId, authUser, deleteRemote }) => {
       try {
         if (action === "list") {
           const sessions = await sessionStore.list();
@@ -384,8 +434,10 @@ export function registerAskTools(
               `Invalid conversationId "${conversationId}". Expected a Gemini conversation ID or /app/<id> URL.`,
             );
           }
-          const authMatch = conversationId.trim().match(/(?:^https?:\/\/[^/]+)?\/?u\/(\d+)\//i);
-          const boundAuth = authMatch?.[1] ?? driver.config.authUser;
+          const authMatch = conversationId.trim().match(/^(?:https?:\/\/[^/]+)?\/?u\/(\d+)\//i);
+          const stored = authUser === undefined && !authMatch ? await sessionStore.get(sessionKey) : null;
+          const boundAuth = authUser ?? authMatch?.[1] ?? stored?.authUser ??
+            stored?.url.match(/\/u\/(\d+)\//)?.[1] ?? driver.config.authUser;
           const origin = new URL(driver.config.appUrl).origin;
           const url =
             boundAuth && boundAuth !== "0"

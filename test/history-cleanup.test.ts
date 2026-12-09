@@ -654,4 +654,168 @@ describe("zero-residue history cleanup", () => {
     expect(deletedBatches).toEqual([{ ids: ["slot0chat"], authUser: "0" }]);
     expect(await cleanupQueue.list()).toEqual([]);
   });
+
+  it("defers premature not_found on brand-new chats and catches MaZiqc zombie resurrections via post-delete verify", async () => {
+    const dir = await makeTempDir();
+    const config = makeConfig(dir, { authUser: "1" });
+    const queue = new CleanupQueue(config.cleanupQueuePath);
+    let deleteCallCount = 0;
+    let liveSidebarIds = new Set<string>(["zombie_cid_1"]);
+
+    const { driver, deletedBatches } = makeMockDriver(config, {
+      listConversations: async () => ({
+        conversations: Array.from(liveSidebarIds).map((id) => ({
+          id,
+          title: `Chat ${id}`,
+          url: `https://gemini.google.com/u/1/app/${id}`,
+          pinned: false,
+          active: false,
+        })),
+      }),
+      deleteConversations: async (ids, opts) => {
+        deleteCallCount += 1;
+        deletedBatches.push({ ids: [...ids], authUser: opts?.authUser });
+        // Call 1: simulate Google backend eventual-consistency premature NOT_FOUND
+        if (deleteCallCount === 1) {
+          return { deleted: [...ids], failed: [], notFound: [...ids] };
+        }
+        // Call 2: GzXR5e succeeds, BUT async title commit resurrects zombie_cid_1 in MaZiqc!
+        if (deleteCallCount === 2) {
+          return { deleted: [...ids], failed: [] };
+        }
+        // Call 3: Re-delete permanently removes it from MaZiqc
+        for (const id of ids) liveSidebarIds.delete(id);
+        return { deleted: [...ids], failed: [] };
+      },
+    });
+    const jm = new JobManager(driver, new SessionStore(config.sessionsPath), queue);
+    managers.push(jm);
+
+    // 1. Enqueue fresh record and drain -> premature not_found MUST NOT drop record or burn attempts
+    await queue.enqueue({
+      conversationId: "zombie_cid_1",
+      authUser: "1",
+      reason: "completed",
+      ownerType: "job",
+      ownerId: "job_z1",
+    });
+    await jm.runMaintenance();
+    const afterPremature = await queue.list();
+    expect(afterPremature).toHaveLength(1);
+    expect(afterPremature[0]?.lastError).toBe("FRESH_NOT_FOUND_RACE");
+    expect(afterPremature[0]?.attempts).toBe(0);
+
+    // 2. Fast-forward nextAttemptAt and drain -> succeeds and schedules post-delete verification
+    const rawQueue = JSON.parse(await fs.readFile(config.cleanupQueuePath, "utf8"));
+    rawQueue.records[0].nextAttemptAt = Date.now() - 1;
+    await fs.writeFile(config.cleanupQueuePath, JSON.stringify(rawQueue), "utf8");
+    await jm.runMaintenance();
+    expect(await queue.list()).toEqual([]);
+    const pendingVerify = await queue.listVerify();
+    expect(pendingVerify.map((v) => v.conversationId)).toEqual(["zombie_cid_1"]);
+
+    // 3. Run verify pass after 8s -> detects zombie_cid_1 resurrected in MaZiqc and re-deletes it!
+    const verifyRes1 = await jm.verifyDeletedConversations(Date.now() + 10_000);
+    expect(verifyRes1.resurrected).toEqual(["zombie_cid_1"]);
+    expect(deletedBatches).toHaveLength(3);
+    expect(liveSidebarIds.size).toBe(0);
+
+    // 4. Final verify check confirms gone and clears verify queue
+    const verifyRes2 = await jm.verifyDeletedConversations(Date.now() + 30_000);
+    expect(verifyRes2.resurrected).toEqual([]);
+    expect(verifyRes2.verifiedGone).toBe(1);
+    expect(await queue.listVerify()).toEqual([]);
+  });
+
+  it("recovers orphaned in-flight disposable fast_rpc chats after daemon restart via WAL without deleting active jobs", async () => {
+    const dir = await makeTempDir();
+    const config = makeConfig(dir, { authUser: "1" });
+    const queue = new CleanupQueue(config.cleanupQueuePath);
+    let resolveFast!: () => void;
+
+    const { driver: driver1, deletedBatches: deleted1 } = makeMockDriver(config, {
+      fastGenerate: async (params) => {
+        params.onProgress?.({ stage: "streaming", cid: "wal_orphan_99", authUser: "0", elapsedMs: 120 });
+        await new Promise<void>((r) => {
+          resolveFast = r;
+        });
+        return {
+          text: "done",
+          reportedModel: "4 Carbon",
+          conversationId: null,
+          remoteConversationId: "wal_orphan_99",
+          authUser: "0",
+          temporaryActive: true,
+          url: "https://gemini.google.com/app",
+        };
+      },
+    });
+    const jm1 = new JobManager(driver1, new SessionStore(config.sessionsPath), queue);
+    managers.push(jm1);
+
+    const started = await jm1.submitAsk({ prompt: "Long task", wait: false });
+    expect(started.ok).toBe(true);
+    await queue.flush();
+
+    // While job is still active in jm1, WAL has recorded it and maintenance MUST NOT delete it!
+    expect((await queue.listInFlight()).map((r) => ({ id: r.conversationId, authUser: r.authUser }))).toEqual([
+      { id: "wal_orphan_99", authUser: "0" },
+    ]);
+    await jm1.runMaintenance();
+    expect(deleted1).toEqual([]);
+
+    // Simulate hard crash / daemon restart: brand-new JobManager loads same cleanupQueuePath
+    const { driver: driver2, deletedBatches: deleted2 } = makeMockDriver(config);
+    const jm2 = new JobManager(
+      driver2,
+      new SessionStore(config.sessionsPath),
+      new CleanupQueue(config.cleanupQueuePath),
+    );
+    managers.push(jm2);
+    await jm2.runMaintenance();
+
+    expect(deleted2).toEqual([{ ids: ["wal_orphan_99"], authUser: "0" }]);
+    expect(await queue.listInFlight()).toEqual([]);
+    expect(await queue.list()).toEqual([]);
+
+    // Cleanly release driver1's hanging promise and wait for background cleanup I/O to settle before rmdir
+    jm1.dispose();
+    resolveFast();
+    await jm1.pollJob(started.job!.jobId, { waitMs: 1_000 }).catch(() => {});
+    await Promise.all([jm1.flushCleanup(), jm2.flushCleanup()]);
+  });
+
+  it("polls briefly after submitPrompt error to catch delayed DOM URL transition to /app/<cid>", async () => {
+    const dir = await makeTempDir();
+    const config = makeConfig(dir, { authUser: "1" });
+    let inspectCount = 0;
+
+    const { driver, deletedBatches } = makeMockDriver(config, {
+      inspectSession: async () => {
+        inspectCount += 1;
+        // 1st inspect (preSession): /app; 2nd inspect (1st catch check): still /app; 3rd inspect: /app/late_canvas_42!
+        const hasCid = inspectCount >= 3;
+        return {
+          status: "ready",
+          url: hasCid ? "https://gemini.google.com/u/1/app/late_canvas_42" : "https://gemini.google.com/u/1/app",
+          conversationId: hasCid ? "late_canvas_42" : null,
+          title: null,
+          currentModel: "Neon",
+          temporaryActive: false,
+          connectionMode: "extension",
+        };
+      },
+      submitPrompt: async () => {
+        throw new Error('Extension RPC "submit_prompt" timed out after 30000ms.');
+      },
+    });
+    const jm = new JobManager(driver, new SessionStore(config.sessionsPath), new CleanupQueue(config.cleanupQueuePath));
+    managers.push(jm);
+
+    await expect(
+      jm.submitAsk({ prompt: "Canvas prompt", feature: "canvas", wait: false }),
+    ).rejects.toThrow(/submit_prompt.*timed out/i);
+
+    expect(deletedBatches).toEqual([{ ids: ["late_canvas_42"], authUser: "1" }]);
+  });
 });

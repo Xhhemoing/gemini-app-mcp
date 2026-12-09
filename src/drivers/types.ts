@@ -107,6 +107,7 @@ export interface FastGetConversationResult {
 export interface DeleteConversationsResult {
   deleted: string[];
   failed: Array<{ id: string; error: string }>;
+  notFound?: string[];
   unsupported?: boolean;
 }
 
@@ -185,6 +186,8 @@ export interface GeminiDriver {
   listConversations(opts: {
     limit: number;
     query?: string;
+    authUser?: string;
+    fastOnly?: boolean;
   }): Promise<{ conversations: ConversationSummary[]; gateSnapshot?: SessionSnapshot }>;
 
   listModels(opts?: {

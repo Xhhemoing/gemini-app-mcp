@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -11,7 +12,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { createBackgroundMcpHandler } from "../src/background.js";
+import type { ExtensionDriver } from "../src/drivers/extension-driver.js";
 import type { JobManager } from "../src/core/job-manager.js";
 import type { GeminiDriver } from "../src/drivers/types.js";
 import { registerStatusTools } from "../src/tools/status.js";
@@ -57,6 +60,67 @@ async function reserveEphemeralPort(): Promise<number> {
   await new Promise<void>((resolve) => reservation.close(() => resolve()));
   return address.port;
 }
+
+it("closes a disconnected HTTP request once and gives the next request a fresh server", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-request-test-"));
+  const connect = vi.spyOn(McpServer.prototype, "connect");
+  const close = vi.spyOn(McpServer.prototype, "close");
+  let enter!: () => void;
+  let finish!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const pending = new Promise<undefined>((resolve) => { finish = () => resolve(undefined); });
+  const driver = {
+    connectionMode: "extension",
+    config: {
+      driver: "extension",
+      sessionsPath: path.join(dir, "sessions.json"),
+      cleanupQueuePath: path.join(dir, "cleanup.json"),
+    },
+    inspectSession: () => {
+      enter();
+      return pending;
+    },
+  } as unknown as ExtensionDriver;
+  const handler = createBackgroundMcpHandler(driver);
+  const http = createHttpServer(handler);
+  const abort = new AbortController();
+  try {
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+    const request = (method: string, params?: unknown, signal?: AbortSignal) =>
+      fetch(`http://127.0.0.1:${address.port}/mcp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        signal,
+      });
+
+    const disconnected = request("tools/call", { name: "gemini_status" }, abort.signal);
+    const aborts = expect(disconnected).rejects.toMatchObject({ name: "AbortError" });
+    await entered;
+    abort.abort();
+    await aborts;
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+
+    const response = await request("tools/list");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ result: { tools: expect.any(Array) } });
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2));
+    expect(new Set(connect.mock.contexts).size).toBe(2);
+    expect(new Set(close.mock.contexts)).toEqual(new Set(connect.mock.contexts));
+  } finally {
+    abort.abort();
+    finish();
+    handler.dispose?.();
+    http.closeAllConnections();
+    await new Promise<void>((resolve) => http.close(() => resolve()));
+    connect.mockRestore();
+    close.mockRestore();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it("keeps one authenticated bridge available after sequential MCP clients exit", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "gemini-background-test-"));
@@ -111,6 +175,7 @@ it("keeps one authenticated bridge available after sequential MCP clients exit",
         expect(tools.map((tool) => tool.name).sort()).toEqual([
           "gemini_ask",
           "gemini_get_conversation",
+          "gemini_list_conversations",
           "gemini_list_gems",
           "gemini_list_notebooks",
           "gemini_poll",

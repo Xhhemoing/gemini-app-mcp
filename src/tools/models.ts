@@ -51,7 +51,7 @@ function registerLegacyModelTools(
             ok: true,
             currentModel: res.currentModel,
             models: res.models,
-            session: await driver.inspectSession({ ensureOpen: false }),
+            ...(authUser ? {} : { session: await driver.inspectSession({ ensureOpen: false }) }),
           });
         });
         if (lease.acquired) return lease.value;
@@ -92,7 +92,7 @@ function registerLegacyModelTools(
           }
           const session = await driver.inspectSession({ ensureOpen: false });
           return okToolResult({
-            ok: true,
+            ok: session.status === "ready",
             previousModel: res.previousModel,
             selectedModel: res.selectedModel,
             session,

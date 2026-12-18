@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Gemini App MCP Bridge</title>
   <style>
     :root {
@@ -10,19 +11,27 @@
       --surface: #ffffff;
       --surface-2: #efece5;
       --fg: #1d1b18;
-      --muted: #6a645b;
+      --muted: #5c564e;
       --line: rgba(29, 27, 24, 0.09);
-      --line-strong: rgba(29, 27, 24, 0.16);
-      --accent: #b86b24;
-      --accent-hover: #9f5a1b;
-      --accent-soft: rgba(184, 107, 36, 0.11);
+      --line-strong: rgba(29, 27, 24, 0.18);
+      --accent: #a65c17;
+      --accent-hover: #8f4e12;
+      --accent-soft: rgba(166, 92, 23, 0.11);
       --on-accent: #ffffff;
-      --ok: #1b7a55;
-      --ok-soft: rgba(27, 122, 85, 0.11);
-      --warn: #b46914;
-      --warn-soft: rgba(180, 105, 20, 0.12);
-      --err: #c23b3b;
-      --err-soft: rgba(194, 59, 59, 0.11);
+      --ok: #156e4b;
+      --ok-bar: #1b835b;
+      --ok-soft: rgba(21, 110, 75, 0.12);
+      --warn: #8c4d07;
+      --warn-bar: #c97316;
+      --warn-soft: rgba(180, 105, 20, 0.14);
+      --err: #a82c2c;
+      --err-bar: #cc3f3f;
+      --err-soft: rgba(194, 59, 59, 0.13);
+      --track-bg: rgba(29, 27, 24, 0.09);
+      --expected-zone: rgba(29, 27, 24, 0.12);
+      --expected-stripe: rgba(29, 27, 24, 0.08);
+      --marker-fg: #1d1b18;
+      --marker-halo: #efece5;
       --shadow-card: 0 1px 2px rgba(24, 20, 15, 0.04), 0 6px 18px -6px rgba(24, 20, 15, 0.08);
       --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
       --ease-silky: cubic-bezier(0.16, 1, 0.3, 1);
@@ -34,19 +43,27 @@
         --surface: #1d1b18;
         --surface-2: #26231f;
         --fg: #f3efe8;
-        --muted: #a29a8f;
+        --muted: #b9b1a5;
         --line: rgba(255, 245, 230, 0.09);
-        --line-strong: rgba(255, 245, 230, 0.16);
+        --line-strong: rgba(255, 245, 230, 0.18);
         --accent: #e5b368;
         --accent-hover: #ecc17f;
         --accent-soft: rgba(229, 179, 104, 0.14);
         --on-accent: #1a150e;
         --ok: #7bd4a8;
-        --ok-soft: rgba(123, 212, 168, 0.13);
-        --warn: #ebb363;
-        --warn-soft: rgba(235, 179, 99, 0.14);
-        --err: #ee8282;
-        --err-soft: rgba(238, 130, 130, 0.14);
+        --ok-bar: #58c08d;
+        --ok-soft: rgba(123, 212, 168, 0.14);
+        --warn: #f0be74;
+        --warn-bar: #e3a24a;
+        --warn-soft: rgba(235, 179, 99, 0.15);
+        --err: #f39595;
+        --err-bar: #e36a6a;
+        --err-soft: rgba(238, 130, 130, 0.16);
+        --track-bg: rgba(255, 245, 230, 0.1);
+        --expected-zone: rgba(255, 245, 230, 0.12);
+        --expected-stripe: rgba(255, 245, 230, 0.08);
+        --marker-fg: #f8f4ec;
+        --marker-halo: #26231f;
         --shadow-card: inset 0 1px 0 rgba(255, 245, 230, 0.06), 0 10px 26px -10px rgba(0, 0, 0, 0.55);
       }
     }
@@ -86,7 +103,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 2px 2px 4px;
+      padding: 2px 2px 2px;
     }
     .brand {
       display: flex;
@@ -174,6 +191,11 @@
       50% { opacity: 0.45; transform: scale(0.82); }
     }
 
+    @keyframes spin-slow {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
     /* Concentric Surface Cards (outer 14px = inner 8px + 6px inset) */
     .card {
       background: var(--surface);
@@ -184,6 +206,442 @@
       display: flex;
       flex-direction: column;
       gap: 9px;
+    }
+
+    /* Quota Pace Monitor Card */
+    .quota-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 0 2px;
+    }
+    .quota-title-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .quota-title-group svg {
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .quota-title {
+      font-weight: 650;
+      font-size: 12.5px;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .tier-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 600;
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 112px;
+    }
+    .tier-chip:empty {
+      display: none;
+    }
+    .scan-btn {
+      min-height: 24px;
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      border-radius: 7px;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .scan-btn.is-scanning svg {
+      animation: spin-slow 900ms linear infinite;
+    }
+
+    .slot-switcher {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+    .slot-switcher[hidden] {
+      display: none;
+    }
+    .slot-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 22px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+    }
+    .slot-pill:hover {
+      color: var(--fg);
+      border-color: var(--line-strong);
+      background: var(--bg);
+    }
+    .slot-pill.is-active {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-color: var(--accent);
+    }
+    .slot-pill-pct {
+      opacity: 0.78;
+      font-weight: 500;
+    }
+    .routing-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      font-size: 11px;
+    }
+    .routing-bar[hidden] {
+      display: none;
+    }
+    .routing-status {
+      color: var(--muted);
+      font-weight: 550;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .routing-status.is-primary {
+      color: var(--accent);
+    }
+    .routing-btn {
+      min-height: 22px;
+      padding: 2px 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+
+    .quota-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .quota-window {
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      border-radius: 9px;
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .quota-row-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .quota-win-meta {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+    }
+    .quota-win-name {
+      font-weight: 650;
+      font-size: 12px;
+      color: var(--fg);
+      white-space: nowrap;
+    }
+    .quota-reset {
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .quota-readout {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .quota-pct {
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      font-size: 13.5px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+      color: var(--fg);
+    }
+    .pace-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--line);
+    }
+    .pace-badge.under,
+    .pace-badge.on_pace {
+      color: var(--ok);
+      background: var(--ok-soft);
+      border-color: transparent;
+    }
+    .pace-badge.ahead {
+      color: var(--warn);
+      background: var(--warn-soft);
+      border-color: transparent;
+    }
+    .pace-badge.critical {
+      color: var(--err);
+      background: var(--err-soft);
+      border-color: transparent;
+    }
+
+    /* Dual-Comparison Progress Bar: Actual Fill + Ideal Average Time-Elapsed Zone & Benchmark Marker */
+    .pace-bar-wrap {
+      position: relative;
+      padding: 3px 0;
+    }
+    .pace-track {
+      position: relative;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--track-bg);
+      overflow: visible;
+      box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+    .pace-track-inner {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .pace-expected-zone {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      background: repeating-linear-gradient(
+        -55deg,
+        var(--expected-zone),
+        var(--expected-zone) 4px,
+        var(--expected-stripe) 4px,
+        var(--expected-stripe) 8px
+      );
+      transform: translateX(-100%);
+      transition: transform 320ms var(--ease-silky);
+    }
+    .pace-actual-fill {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      border-radius: 999px;
+      background: var(--ok-bar);
+      transform: translateX(-100%);
+      transition: transform 320ms var(--ease-silky), background-color 180ms ease;
+    }
+    .pace-actual-fill.ahead {
+      background: var(--warn-bar);
+    }
+    .pace-actual-fill.critical {
+      background: var(--err-bar);
+    }
+    .pace-actual-fill.unknown {
+      background: var(--accent);
+    }
+    .pace-marker-rail {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      transform: translateX(0%);
+      transition: transform 320ms var(--ease-silky);
+      z-index: 2;
+    }
+    .pace-marker {
+      position: absolute;
+      left: 0;
+      top: -3px;
+      bottom: -3px;
+      width: 2.5px;
+      margin-left: -1.25px;
+      border-radius: 2px;
+      background: var(--marker-fg);
+      box-shadow: 0 0 0 1.5px var(--marker-halo);
+      pointer-events: none;
+    }
+    .pace-marker::before {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: 50%;
+      width: 5px;
+      height: 5px;
+      transform: translateX(-50%) rotate(45deg);
+      border-radius: 1px;
+      background: var(--marker-fg);
+      box-shadow: 0 0 0 1px var(--marker-halo);
+    }
+
+    .quota-row-sub {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .quota-sub-metric {
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      font-size: 10px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .quota-empty {
+      background: var(--surface-2);
+      border: 1px dashed var(--line-strong);
+      border-radius: 9px;
+      padding: 10px;
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .quota-notice {
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--warn);
+      background: var(--warn-soft);
+      border-radius: 8px;
+      padding: 6px 8px;
+      word-break: break-word;
+    }
+    .quota-notice.err {
+      color: var(--err);
+      background: var(--err-soft);
+    }
+    .quota-notice:empty {
+      display: none;
+    }
+
+    /* History Drawer Legend, Sparkline & Compact Hourly Table */
+    .pace-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--muted);
+      padding: 0 1px;
+    }
+    .legend-items {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .legend-swatch {
+      width: 10px;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--ok-bar);
+      display: inline-block;
+    }
+    .legend-needle {
+      width: 2.5px;
+      height: 10px;
+      border-radius: 2px;
+      background: var(--marker-fg);
+      display: inline-block;
+    }
+    .sparkline-box {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px 8px 5px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .sparkline-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .sparkline-svg {
+      width: 100%;
+      height: 44px;
+      display: block;
+    }
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
+      font-size: 10px;
+      font-variant-numeric: tabular-nums;
+    }
+    .history-row {
+      display: grid;
+      grid-template-columns: 74px 1fr 1fr;
+      gap: 4px;
+      padding: 3px 6px;
+      border-radius: 6px;
+      background: var(--bg);
+      color: var(--fg);
+      align-items: center;
+    }
+    .history-row.header-row {
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-weight: 600;
+      padding-bottom: 1px;
+    }
+    .history-cell-right {
+      text-align: right;
+    }
+    .credits-note {
+      font-size: 10.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      justify-content: space-between;
+      padding: 2px 2px 0;
+    }
+    .credits-note:empty {
+      display: none;
     }
 
     /* Magnetic Primary Toggle Row */
@@ -324,7 +782,8 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11.5px;
+      gap: 6px;
+      font-size: 11px;
       font-weight: 550;
       color: var(--muted);
       cursor: pointer;
@@ -334,7 +793,13 @@
     }
     details.drawer > summary::-webkit-details-marker { display: none; }
     details.drawer > summary:hover { color: var(--fg); }
+    details.drawer > summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 5px;
+    }
     details.drawer > summary .chev {
+      flex-shrink: 0;
       transition: transform 220ms var(--ease-snappy);
     }
     details.drawer[open] > summary .chev {
@@ -441,6 +906,63 @@
     </div>
   </div>
 
+  <!-- Quota Pace Monitor Card (1h auto-scan + actual vs reset-cycle expected pace) -->
+  <section class="card quota-card" aria-labelledby="quota-card-title">
+    <div class="quota-head">
+      <div class="quota-title-group">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4.5 16.5a8 8 0 1 1 15 0" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          <path d="M12 13.5l4-4" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          <circle cx="12" cy="14" r="1.6" fill="currentColor"/>
+        </svg>
+        <span id="quota-card-title" class="quota-title" data-i18n="quotaTitle">Quota Pace</span>
+        <span id="quota-tier" class="tier-chip"></span>
+      </div>
+      <button id="scan-usage-btn" class="scan-btn" type="button" data-craft-trigger>
+        <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4.5 12a7.5 7.5 0 0 1 13.1-5M19.5 12a7.5 7.5 0 0 1-13.1 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M17.6 4.5v2.8h-2.8M6.4 19.5v-2.8h2.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span id="scan-usage-label" data-i18n="scanNow">Scan</span>
+      </button>
+    </div>
+
+    <div id="quota-slot-switcher" class="slot-switcher" hidden></div>
+    <div id="quota-routing-bar" class="routing-bar" hidden>
+      <span id="quota-routing-status" class="routing-status"></span>
+      <button id="quota-primary-btn" class="routing-btn" type="button"></button>
+    </div>
+    <div id="quota-windows" class="quota-list"></div>
+    <div id="quota-notice" class="quota-notice"></div>
+
+    <details id="quota-history-drawer" class="drawer" data-craft-panel>
+      <summary>
+        <span id="quota-meta-summary" data-i18n="quotaAutoMeta">Auto-scan every 1h</span>
+        <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M6.5 9.5L12 15l5.5-5.5" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </summary>
+      <div class="drawer-body">
+        <div class="pace-legend">
+          <span class="legend-items">
+            <span class="legend-item"><span class="legend-swatch"></span><span data-i18n="legendActual">Used</span></span>
+            <span class="legend-item"><span class="legend-needle"></span><span data-i18n="legendExpected">Ideal pace</span></span>
+          </span>
+          <span id="quota-next-scan" class="quota-sub-metric"></span>
+        </div>
+        <div id="quota-sparkline-box" class="sparkline-box" hidden>
+          <div class="sparkline-head">
+            <span id="sparkline-title"></span>
+            <span id="sparkline-range"></span>
+          </div>
+          <svg id="quota-sparkline-svg" class="sparkline-svg" viewBox="0 0 280 44" preserveAspectRatio="none" role="img" aria-label="Usage trend"></svg>
+        </div>
+        <div id="quota-history-list" class="history-list"></div>
+        <div id="quota-credits-note" class="credits-note"></div>
+      </div>
+    </details>
+  </section>
+
   <div class="card">
     <label class="toggle-row" for="enabled">
       <span class="toggle-label">
@@ -473,7 +995,7 @@
       <input id="import-file" type="file" accept=".json,application/json" style="display: none;" />
     </div>
 
-    <details class="drawer">
+    <details class="drawer" data-craft-panel>
       <summary>
         <span data-i18n="drawerSummary">Connection &amp; Tab Settings</span>
         <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -490,6 +1012,10 @@
             <label for="auth-user" data-i18n="authUserLabel">Account Slot (/u/N, optional)</label>
             <input id="auth-user" type="text" placeholder="Blank for default /app" />
           </div>
+        </div>
+        <div class="field">
+          <label for="auth-user-pool" data-i18n="authUserPoolLabel">Account Pool (e.g. 0,1 — optional)</label>
+          <input id="auth-user-pool" type="text" placeholder="Blank for auto-discovery (0..4)" />
         </div>
         <div class="field">
           <label for="token" data-i18n="tokenLabel">Pairing Token (or paste full bridge.json)</label>
@@ -526,6 +1052,7 @@
     <div id="feedback" class="msg"></div>
   </div>
 
+  <script src="popup-i18n.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

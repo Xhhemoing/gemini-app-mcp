@@ -138,6 +138,12 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
     maxSockets: 16,
     scheduling: "fifo",
   });
+  const controlAgent = new Agent({
+    keepAlive: true,
+    keepAliveMsecs: 30_000,
+    maxSockets: 4,
+    scheduling: "fifo",
+  });
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
   let shuttingDown = false;
   let protocolVersion: string | undefined;
@@ -149,6 +155,7 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
     input.close();
     process.stdin.pause();
     agent.destroy();
+    controlAgent.destroy();
     process.stdout.write("", exit);
   };
   for (const event of ["end", "close", "error"] as const) {
@@ -189,13 +196,28 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
       message.params._meta &&
       typeof message.params._meta === "object" &&
       message.params._meta.progressToken !== undefined;
+    const isFastControl =
+      message.method === "initialize" ||
+      message.method === "ping" ||
+      (typeof message.method === "string" &&
+        (message.method.startsWith("notifications/") || message.method.endsWith("/list")));
     const sendUpstream = (attempt: number) => {
+      // Leave headroom inside Codex's 30s startup budget when the daemon is busy.
+      const startup = message.method === "initialize" || message.method === "tools/list";
+      const upstreamTimeoutMs = startup ? 25_000 : isFastControl ? 8_000 : 660_000;
+      let totalDeadline: ReturnType<typeof setTimeout> | undefined;
+      const clearDeadline = () => {
+        if (totalDeadline !== undefined) {
+          clearTimeout(totalDeadline);
+          totalDeadline = undefined;
+        }
+      };
       const upstream = request({
         hostname: "127.0.0.1",
         port: config.extensionPort,
         path: "/mcp",
         method: "POST",
-        agent,
+        agent: isFastControl ? controlAgent : agent,
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/json, text/event-stream",
@@ -206,6 +228,7 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
         },
       }, (response) => {
         if (response.statusCode === 401 && attempt === 0 && !shuttingDown && !config.extensionToken) {
+          clearDeadline();
           response.resume();
           void readBridgeToken(config, 1_000)
             .then((refreshed) => {
@@ -220,13 +243,18 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
           return;
         }
         if (response.statusCode !== 200) {
+          clearDeadline();
           response.resume();
           if (response.statusCode !== 202) fail(`HTTP ${response.statusCode ?? "unknown"}`);
           return;
         }
         const contentType = String(response.headers["content-type"] ?? "").toLowerCase();
         response.setEncoding("utf8");
-        response.once("error", (err) => fail(err.message));
+        response.once("error", (err) => {
+          clearDeadline();
+          fail(err.message);
+        });
+        response.once("close", clearDeadline);
         if (contentType.includes("text/event-stream")) {
           let sseBuffer = "";
           let deliveredResult = false;
@@ -264,6 +292,7 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
             }
           });
           response.once("end", () => {
+            clearDeadline();
             if (shuttingDown) return;
             if (sseBuffer.trim()) emitEventBlock(sseBuffer);
             if (!deliveredResult && message.id !== undefined) {
@@ -275,6 +304,7 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
         let body = "";
         response.on("data", (chunk: string) => { body += chunk; });
         response.once("end", () => {
+          clearDeadline();
           if (shuttingDown) return;
           try {
             const reply = JSON.parse(body);
@@ -287,22 +317,23 @@ export async function connectToBackground(config: AppConfig): Promise<void> {
           }
         });
       });
-      const isFastControl =
-        message.method === "initialize" ||
-        message.method === "ping" ||
-        (typeof message.method === "string" &&
-          (message.method.startsWith("notifications/") || message.method.endsWith("/list")));
-      const upstreamTimeoutMs = isFastControl ? 8_000 : 660_000;
       upstream.setNoDelay(true);
       upstream.setTimeout(upstreamTimeoutMs, () => {
+        clearDeadline();
         upstream.destroy(new Error(`upstream timeout after ${upstreamTimeoutMs}ms`));
       });
+      totalDeadline = setTimeout(() => {
+        upstream.destroy(new Error(`upstream deadline exceeded after ${upstreamTimeoutMs + 15_000}ms`));
+      }, upstreamTimeoutMs + 15_000);
+      totalDeadline.unref();
       const isIdempotentMethod =
         isFastControl ||
         message.method === "resources/read" ||
         message.method === "prompts/get";
       let requestFlushed = false;
+      upstream.once("close", clearDeadline);
       upstream.once("error", (err: NodeJS.ErrnoException) => {
+        clearDeadline();
         const canRetryCode =
           err?.code === "ECONNREFUSED" ||
           (err?.code === "ECONNRESET" && (isIdempotentMethod || !requestFlushed));

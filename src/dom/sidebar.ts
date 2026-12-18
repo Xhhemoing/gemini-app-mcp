@@ -104,10 +104,19 @@ export async function listConversations(
 }
 
 export async function startNewChat(page: Page, appUrl: string): Promise<void> {
+  const prevId = extractConversationIdFromUrl(page.url());
+  const configuredOrigin = new URL(appUrl).origin;
   const newChatBtn = page.locator(combinedSelector(SELECTORS.newChatButton)).first();
   if (await newChatBtn.isVisible().catch(() => false)) {
     await newChatBtn.click();
-    await page.waitForTimeout(300);
+    const navDeadline = Date.now() + 5_000;
+    while (Date.now() < navDeadline) {
+      if (extractConversationIdFromUrl(page.url()) === null) break;
+      await page.waitForTimeout(150);
+    }
+    if (extractConversationIdFromUrl(page.url()) !== null) {
+      await page.goto(appUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    }
   } else {
     await page.goto(appUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
   }
@@ -115,8 +124,27 @@ export async function startNewChat(page: Page, appUrl: string): Promise<void> {
   await page
     .locator(combinedSelector(SELECTORS.composer))
     .first()
-    .waitFor({ state: "visible", timeout: 10_000 })
-    .catch(() => {});
+    .waitFor({ state: "visible", timeout: 10_000 });
+
+  const afterUrl = page.url();
+  let afterOrigin = "";
+  try {
+    afterOrigin = new URL(afterUrl).origin;
+  } catch {
+    afterOrigin = "";
+  }
+  if (afterOrigin !== configuredOrigin) {
+    throw new Error(
+      `startNewChat landed on unexpected origin "${afterOrigin || afterUrl}" (expected "${configuredOrigin}").`,
+    );
+  }
+  const afterId = extractConversationIdFromUrl(afterUrl);
+  if (afterId !== null) {
+    if (prevId && afterId === prevId) {
+      throw new Error(`startNewChat failed to leave previous conversation "${prevId}".`);
+    }
+    throw new Error(`startNewChat landed on existing conversation "${afterId}" instead of a blank chat.`);
+  }
 }
 
 export function normalizeConversationTarget(

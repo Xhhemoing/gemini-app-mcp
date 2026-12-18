@@ -1196,7 +1196,8 @@ it("auto-heals a stale sessionKey when Gemini Web reports CONVERSATION_NOT_FOUND
   expect(healed?.conversationId).toBe("fresh_chat_2");
 });
 
-it("propagates sources, modelDowngraded, gemId, and onProgress through fastGenerate", async () => {
+it("reports Carbon downgrades without leaking text, and preserves sources for verified replies", async () => {
+  let downgrade = true;
   const progressSeen: string[] = [];
   const fastGenerate = vi.fn(async (opts: { gemId?: string; onProgress?: (p: { stage: string }) => void }) => {
     opts.onProgress?.({ stage: "streaming" });
@@ -1204,8 +1205,8 @@ it("propagates sources, modelDowngraded, gemId, and onProgress through fastGener
       text: "Grounded answer",
       sources: [{ title: "Docs", url: "https://example.com/docs", domain: "example.com" }],
       requestedModel: "gemini-4-carbon",
-      reportedModel: "4 Hydrogen",
-      modelDowngraded: true,
+      reportedModel: downgrade ? "4 Hydrogen" : "4 Carbon",
+      modelDowngraded: downgrade,
       conversationId: null,
       temporaryActive: true,
       url: "https://gemini.google.com/app",
@@ -1226,12 +1227,19 @@ it("propagates sources, modelDowngraded, gemId, and onProgress through fastGener
     onProgress: (p) => progressSeen.push(p.stage),
   });
 
-  expect(res.ok).toBe(true);
+  expect(res.ok).toBe(false);
+  expect(res.job?.error).toContain("MODEL_MISMATCH");
+  expect(res.job?.response).toBeUndefined();
   expect(fastGenerate).toHaveBeenCalledWith(expect.objectContaining({ gemId: "gem_custom_9" }));
   expect(progressSeen).toEqual(["streaming"]);
   expect(res.job?.modelDowngraded).toBe(true);
   expect(res.job?.requestedModel).toBe("gemini-4-carbon");
-  expect(res.job?.response?.sources).toEqual([
+  downgrade = false;
+  const verified = await manager.submitAsk({
+    prompt: "Check docs", model: "gemini-4-carbon", includeSources: true,
+  });
+  expect(verified.ok).toBe(true);
+  expect(verified.job?.response?.sources).toEqual([
     { title: "Docs", url: "https://example.com/docs", domain: "example.com" },
   ]);
 

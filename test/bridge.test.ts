@@ -348,4 +348,26 @@ describe("ExtensionBridgeServer security & lifecycle", () => {
     cleanups.push(async () => ws2.close());
     expect(bridge.isClientConnected()).toBe(true);
   });
+
+  it("serializes concurrent start() and stop() without leaking an active listener", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-race-test-"));
+    cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }));
+
+    const bridge = new ExtensionBridgeServer(
+      {
+        port: 0,
+        bridgeConfigPath: path.join(tempDir, "bridge.json"),
+      },
+      createLogger(false),
+    );
+    const s1 = bridge.start();
+    const s2 = bridge.start();
+    const stopPromise = bridge.stop();
+    await Promise.all([s1, s2, stopPromise]);
+    expect(bridge.isClientConnected()).toBe(false);
+    // Subsequent start after clean stop must work cleanly
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+    expect(bridge.port).toBeGreaterThan(0);
+  });
 });

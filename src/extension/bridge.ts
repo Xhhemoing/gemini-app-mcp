@@ -1,7 +1,6 @@
+import { loadOrCreateBridgeToken } from "./bridge-config.js";
 import crypto from "node:crypto";
-import fs from "node:fs/promises";
 import http from "node:http";
-import path from "node:path";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { Logger } from "../logger.js";
 
@@ -51,81 +50,7 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   }
 }
 
-interface StoredBridgeConfig {
-  port: number;
-  token: string;
-  authUser: string;
-  authUserPool: string[] | string;
-  createdAt: string;
-  note: string;
-}
-
-async function readBridgeConfig(configPath: string): Promise<Partial<StoredBridgeConfig> | null> {
-  try {
-    const config = JSON.parse(await fs.readFile(configPath, "utf8"));
-    return config && typeof config === "object" && !Array.isArray(config) ? config : {};
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
-    if (err instanceof SyntaxError) return {};
-    throw err;
-  }
-}
-
-export async function loadOrCreateBridgeConfig(
-  configPath: string,
-  opts: { port?: number; authUser?: string; authUserPool?: string[] } = {},
-): Promise<{ config: StoredBridgeConfig; configPath: string; created: boolean }> {
-  for (;;) {
-    const existing = await readBridgeConfig(configPath);
-    const token = typeof existing?.token === "string" ? existing.token.trim() : "";
-    const created = token.length < 32;
-    const savedPort = existing?.port;
-    const config: StoredBridgeConfig = {
-      ...existing,
-      port: opts.port ?? (savedPort !== undefined && Number.isInteger(savedPort) &&
-        savedPort >= 1024 && savedPort <= 65535 ? savedPort : 17_321),
-      token: created ? crypto.randomBytes(32).toString("hex") : token,
-      authUser: opts.authUser ?? existing?.authUser ?? "",
-      authUserPool: opts.authUserPool ?? existing?.authUserPool ?? [],
-      createdAt: existing?.createdAt ?? new Date().toISOString(),
-      note: existing?.note ?? "Import this file in the Gemini App MCP Bridge Chrome extension popup.",
-    };
-    const payload = JSON.stringify(config, null, 2);
-    if (JSON.stringify(existing, null, 2) === payload) return { config, configPath, created };
-
-    await fs.mkdir(path.dirname(configPath), { recursive: true, mode: 0o700 });
-    const tmpPath = `${configPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    try {
-      await fs.writeFile(tmpPath, payload + "\n", { encoding: "utf8", mode: 0o600 });
-      if (existing === null) {
-        try {
-          await fs.link(tmpPath, configPath);
-          return { config, configPath, created };
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === "EEXIST") continue;
-          if (code !== "EPERM" && code !== "EXDEV" && code !== "ENOTSUP") throw err;
-        }
-      }
-      await fs.rename(tmpPath, configPath);
-      return { config, configPath, created };
-    } finally {
-      await fs.unlink(tmpPath).catch(() => {});
-    }
-  }
-}
-
-export async function loadOrCreateBridgeToken(
-  bridgeConfigPath: string,
-  explicitToken?: string,
-  port?: number,
-): Promise<{ token: string; configPath: string; created: boolean }> {
-  if (explicitToken?.trim()) {
-    return { token: explicitToken.trim(), configPath: bridgeConfigPath, created: false };
-  }
-  const { config, configPath, created } = await loadOrCreateBridgeConfig(bridgeConfigPath, { port });
-  return { token: config.token, configPath, created };
-}
+export { loadOrCreateBridgeConfig, loadOrCreateBridgeToken, updateBridgeAccountConfig } from "./bridge-config.js";
 
 export class ExtensionBridgeServer {
   private httpServer: http.Server | null = null;
@@ -138,8 +63,13 @@ export class ExtensionBridgeServer {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private readonly unauthSockets = new Set<WebSocket>();
   private readonly connectedListeners = new Set<() => void>();
+  private readonly accountPrefsListeners = new Set<
+    (prefs: { primarySlot?: string | null; authUserPool?: string[] }) => void
+  >();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
   private started = false;
+  private startPromise: Promise<void> | null = null;
+  private stopRequested = false;
   private boundPort = 0;
 
   constructor(
@@ -172,14 +102,82 @@ export class ExtensionBridgeServer {
     return () => { this.connectedListeners.delete(listener); };
   }
 
+  waitForClientConnected(timeoutMs = 10_000): Promise<boolean> {
+    if (this.isClientConnected()) {
+      return Promise.resolve(true);
+    }
+    const waitMs = Math.max(0, Math.floor(timeoutMs));
+    if (waitMs === 0) {
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const cleanup = () => {
+        unsubscribe();
+        clearTimeout(timer);
+      };
+      const unsubscribe = this.onClientConnected(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(this.isClientConnected());
+      });
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(this.isClientConnected());
+      }, waitMs);
+      timer.unref?.();
+      // Guard against a connection completing right before listener registration.
+      if (this.isClientConnected() && !settled) {
+        settled = true;
+        cleanup();
+        resolve(true);
+      }
+    });
+  }
+
+  onAccountPrefs(
+    listener: (prefs: { primarySlot?: string | null; authUserPool?: string[] }) => void,
+  ): () => void {
+    this.accountPrefsListeners.add(listener);
+    return () => { this.accountPrefsListeners.delete(listener); };
+  }
+
+  sendAccountPrefs(prefs: { primarySlot?: string | null; authUserPool?: string[] }): void {
+    if (!this.activeSocket || this.activeSocket.readyState !== WebSocket.OPEN) return;
+    try {
+      this.activeSocket.send(
+        JSON.stringify({
+          type: "sync_account_prefs",
+          ...(prefs.primarySlot !== undefined ? { primarySlot: prefs.primarySlot ?? "" } : {}),
+          ...(prefs.authUserPool !== undefined ? { authUserPool: prefs.authUserPool } : {}),
+        }),
+      );
+    } catch {
+      // ignore send errors on closing socket
+    }
+  }
+
   async start(handleMcp?: http.RequestListener): Promise<void> {
     if (this.started) return;
+    if (this.startPromise) return this.startPromise;
+    this.stopRequested = false;
+    const p = this.startInternal(handleMcp).finally(() => {
+      if (this.startPromise === p) this.startPromise = null;
+    });
+    this.startPromise = p;
+    return p;
+  }
 
+  private async startInternal(handleMcp?: http.RequestListener): Promise<void> {
     const tokenInfo = await loadOrCreateBridgeToken(
       this.config.bridgeConfigPath,
       this.config.token,
       this.config.port || 17_321,
     );
+    if (this.stopRequested) return;
     this.secretToken = tokenInfo.token;
 
     const httpServer = http.createServer((req, res) => {
@@ -265,6 +263,11 @@ export class ExtensionBridgeServer {
     this.httpServer = httpServer;
     this.wss = wss;
     this.started = true;
+
+    if (this.stopRequested) {
+      await this.closeListeners();
+      return;
+    }
 
     this.logger.info("Extension WebSocket bridge listening on loopback", {
       endpoint: `ws://127.0.0.1:${this.boundPort}${BRIDGE_PATH}`,
@@ -468,6 +471,41 @@ export class ExtensionBridgeServer {
         return;
       }
 
+      if (msg.type === "account_prefs") {
+        let primarySlot: string | null | undefined;
+        if (msg.primarySlot === null || (typeof msg.primarySlot === "string" && msg.primarySlot.trim() === "")) {
+          primarySlot = null;
+        } else if (typeof msg.primarySlot === "number" && Number.isInteger(msg.primarySlot) && msg.primarySlot >= 0 && msg.primarySlot <= 999) {
+          primarySlot = String(msg.primarySlot);
+        } else if (typeof msg.primarySlot === "string" && /^\d{1,3}$/.test(msg.primarySlot.trim())) {
+          primarySlot = String(Number(msg.primarySlot.trim()));
+        }
+        let authUserPool: string[] | undefined;
+        if (Array.isArray(msg.authUserPool)) {
+          const uniquePool: string[] = [];
+          for (const raw of msg.authUserPool.slice(0, 32)) {
+            const clean = String(raw ?? "").trim();
+            if (/^\d{1,3}$/.test(clean)) {
+              const canon = String(Number(clean));
+              if (!uniquePool.includes(canon) && uniquePool.length < 16) uniquePool.push(canon);
+            }
+          }
+          authUserPool = uniquePool;
+        }
+        if (primarySlot === undefined && authUserPool === undefined) return;
+        for (const listener of this.accountPrefsListeners) {
+          try {
+            listener({
+              ...(primarySlot !== undefined ? { primarySlot } : {}),
+              ...(authUserPool !== undefined ? { authUserPool } : {}),
+            });
+          } catch (err) {
+            this.logger.warn("Account prefs listener failed", { error: String(err) });
+          }
+        }
+        return;
+      }
+
       if (msg.type === "rpc_progress" && typeof msg.id === "string") {
         const pending = this.pendingRpcs.get(msg.id);
         if (!pending || pending.generation !== myGeneration) return;
@@ -603,12 +641,23 @@ export class ExtensionBridgeServer {
     const id = crypto.randomUUID();
     const generation = this.activeGeneration;
     const serialized = JSON.stringify({ type: "rpc", id, method, params });
+    const payloadBytes = Buffer.byteLength(serialized, "utf8");
 
-    if (Buffer.byteLength(serialized, "utf8") > MAX_PAYLOAD_BYTES) {
+    if (payloadBytes > MAX_PAYLOAD_BYTES) {
       throw new Error(`Outbound RPC payload for "${method}" exceeds ${MAX_PAYLOAD_BYTES} bytes.`);
     }
 
     const ws = this.activeSocket;
+    if (this.pendingRpcs.size >= 64) {
+      throw new Error(
+        `Extension RPC queue saturated (${this.pendingRpcs.size} in-flight requests); retry after active calls settle.`,
+      );
+    }
+    if (ws.bufferedAmount + payloadBytes > 32 * 1024 * 1024) {
+      throw new Error(
+        `Extension WebSocket outbound buffer saturated (${ws.bufferedAmount} bytes queued); refusing "${method}".`,
+      );
+    }
     const hardTimeoutMs = opts?.hardTimeoutMs ?? timeoutMs;
     const hardDeadlineMs = Date.now() + hardTimeoutMs;
     const initialWaitMs = Math.min(timeoutMs, hardTimeoutMs);
@@ -664,6 +713,14 @@ export class ExtensionBridgeServer {
   }
 
   async stop(): Promise<void> {
+    this.stopRequested = true;
+    if (this.startPromise) {
+      await this.startPromise.catch(() => {});
+    }
+    await this.closeListeners();
+  }
+
+  private async closeListeners(): Promise<void> {
     this.stopHeartbeat();
     for (const [id, pending] of this.pendingRpcs.entries()) {
       clearTimeout(pending.timer);

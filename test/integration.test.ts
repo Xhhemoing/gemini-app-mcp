@@ -498,10 +498,11 @@ describe("end-to-end MCP stdio server + Playwright integration", () => {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   });
 
-  it("exposes all 18 Gemini App MCP tools", async () => {
+  it("exposes all 19 Gemini App MCP tools", async () => {
     const listed = await client.listTools();
     const names = listed.tools.map((t) => t.name).sort();
     expect(names).toEqual([
+      "gemini_accounts",
       "gemini_ask",
       "gemini_get_conversation",
       "gemini_list_conversations",

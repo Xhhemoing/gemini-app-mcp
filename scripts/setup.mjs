@@ -35,24 +35,42 @@ for (const slot of authUserPool) {
 
 async function main() {
   const appDataDir = getAppDataDir(process.env, process.platform);
-  const bridgePath = path.join(appDataDir, "bridge.json");
+  const bridgePath = process.env.GEMINI_BRIDGE_CONFIG_PATH?.trim()
+    ? path.resolve(process.env.GEMINI_BRIDGE_CONFIG_PATH.trim())
+    : path.join(appDataDir, "bridge.json");
   const { config, configPath, created } = await loadOrCreateBridgeConfig(bridgePath, {
     port,
     authUser: authUser || undefined,
     authUserPool: authUserPool.length > 0 ? authUserPool : undefined,
   });
 
+  const normalizedPool = Array.isArray(config.authUserPool)
+    ? config.authUserPool.map((s) => String(s).trim()).filter((s) => /^\d+$/.test(s))
+    : typeof config.authUserPool === "string"
+      ? config.authUserPool
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter((s) => /^\d+$/.test(s))
+      : [];
   const localConfigPath = path.join(rootDir, "extension", "local-config.json");
   const localConfig = {
     enabled: true,
     port: config.port,
     token: config.token,
     authUser: config.authUser,
+    authUserPool: normalizedPool,
+    primarySlot: typeof config.primarySlot === "string" ? config.primarySlot : "",
   };
-  await fs.writeFile(localConfigPath, JSON.stringify(localConfig, null, 2) + "\n", {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  const tmpLocalPath = `${localConfigPath}.${process.pid}.tmp`;
+  try {
+    await fs.writeFile(tmpLocalPath, JSON.stringify(localConfig, null, 2) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await fs.rename(tmpLocalPath, localConfigPath);
+  } finally {
+    await fs.unlink(tmpLocalPath).catch(() => {});
+  }
 
   const entryPath = path.join(rootDir, "dist", "index.js").replace(/\\/g, "/");
   const extensionDir = path.join(rootDir, "extension");

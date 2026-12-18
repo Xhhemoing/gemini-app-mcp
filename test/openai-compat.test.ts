@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -14,7 +14,9 @@ import { createLogger } from "../src/logger.js";
 import type { JobManager } from "../src/core/job-manager.js";
 import type { GeminiDriver } from "../src/drivers/types.js";
 import {
+  closeUnbalancedCodeFence,
   createOpenAiCompatHandler,
+  extractMultimodalPayload,
   formatOpenAiMessagesToPrompt,
   resolveOpenAiModelSpec,
 } from "../src/openai-compat.js";
@@ -272,6 +274,56 @@ describe("OpenAI-compatible local gateway", () => {
     }
   });
 
+  it("degrades gemini_status(includeUsage=true) cleanly to passive_cooldown when ViewerRpcs.getUserStatus is removed", async () => {
+    const driver = {
+      connectionMode: "extension",
+      config: { authUserPool: ["1"], authUser: "1" },
+      inspectSession: async () => ({ status: "disconnected", url: "", conversationId: null, title: null, currentModel: null }),
+      getDiagnostics: () => ({ extensionConnected: true, extensionVersion: "2.12.0" }),
+      getUsage: async () => ({
+        ok: false,
+        windows: [],
+        fetchedAt: Date.now(),
+        error: "Gemini rejected usage query: field does not exist: ViewerRpcs.getUserStatus",
+      }),
+    } as unknown as GeminiDriver;
+    const jobManager = {
+      getActiveJobId: () => null,
+      getActiveDomJobIds: () => [],
+      getActiveFastJobIds: () => [],
+      getJobSummaries: () => ({ activeJobs: [], recentJobs: [] }),
+      getAccountCapabilities: async () => [{ authUser: "1", signedIn: true, supportsAdvancedModels: true }],
+      getCleanupDiagnostics: async () => ({ total: 0, due: 0, exhausted: 0, inFlight: 0 }),
+    } as unknown as JobManager;
+    const server = new McpServer({ name: "status-usage-fallback-test", version: "1" });
+    registerStatusTools(server, driver, jobManager, false);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "status-usage-fallback-client", version: "1" });
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const res = await client.callTool({ name: "gemini_status", arguments: { includeUsage: true } });
+      expect(res.structuredContent).toMatchObject({
+        ok: true,
+        usage: {
+          ok: true,
+          mode: "passive_cooldown",
+          usageFallback: true,
+        },
+        usageByAuthUser: {
+          "1": {
+            ok: true,
+            mode: "passive_cooldown",
+            usageFallback: true,
+          },
+        },
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("rejects non-string message roles with 400 and preserves non-schema usage errors", async () => {
     const fakeDriver = {
       connectionMode: "extension",
@@ -428,6 +480,356 @@ describe("OpenAI-compatible local gateway", () => {
       expect(imgRes.status).toBe(200);
       const imgJson = (await imgRes.json()) as { data: Array<{ b64_json: string; mime_type: string }> };
       expect(imgJson.data[0]).toMatchObject({ b64_json: "iVBORw0KGgo=", mime_type: "image/png" });
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("extracts base64 image_url payloads, applies gemini-preset:vision_audit, cleans temp files, and rejects file:///https://", async () => {
+    const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let receivedFiles: string[] = [];
+    let receivedOpts: Record<string, unknown> = {};
+    const submitAsk = vi.fn().mockImplementation(async (opts: Record<string, unknown>) => {
+      receivedOpts = opts;
+      receivedFiles = Array.isArray(opts.files) ? [...(opts.files as string[])] : [];
+      for (const f of receivedFiles) {
+        await access(f);
+      }
+      return {
+        ok: true,
+        job: {
+          jobId: "fast_vision_1",
+          status: "completed",
+          transport: "fast_rpc",
+          requestedModel: "Neon",
+          durationMs: 120,
+          feature: "default",
+          isolation: "temporary",
+          temporaryActive: true,
+          conversationId: null,
+          turnIndex: 0,
+          startedAt: Date.now() - 120,
+          updatedAt: Date.now(),
+          session: { status: "ready", url: "", conversationId: null, title: null, currentModel: "Neon", connectionMode: "extension" },
+          response: {
+            markdown: "Defect table ready.",
+            plainText: "Defect table ready.",
+            truncated: false,
+            totalChars: 19,
+            codeBlocks: [],
+          },
+        },
+      };
+    });
+    const fakeDriver = { getDiagnostics: () => ({ extensionConnected: true }) } as unknown as ExtensionDriver;
+    const fakeJobManager = { submitAsk, pollJobs: vi.fn(), pollJob: vi.fn() } as unknown as JobManager;
+    const handler = createOpenAiCompatHandler(fakeDriver, fakeJobManager);
+    const server = createHttpServer((req, res) => {
+      void handler(req, res);
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const okRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-preset:vision_audit",
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "Audit these screenshots" },
+                { type: "image_url", image_url: { url: `data:image/png;base64,${pngB64}` } },
+                { type: "image_url", image_url: { url: `data:image/png;base64,${pngB64}` } },
+              ],
+            },
+          ],
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(receivedFiles).toHaveLength(2);
+      expect(receivedOpts.model).toBe("Neon");
+      expect(receivedOpts.crossReview).toBe(false);
+      expect(String(receivedOpts.prompt)).toContain("[PRESET: VISION_AUDIT]");
+      for (const f of receivedFiles) {
+        await expect(access(f)).rejects.toThrow();
+      }
+
+      // Reject file:// LFI
+      const fileRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-fast",
+          messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "file:///etc/passwd" } }] }],
+        }),
+      });
+      expect(fileRes.status).toBe(400);
+
+      // Reject remote https:// SSRF
+      const httpRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-fast",
+          messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "https://example.com/a.png" } }] }],
+        }),
+      });
+      expect(httpRes.status).toBe(400);
+
+      // Reject >10 images
+      const tooManyParts = Array.from({ length: 11 }, () => ({
+        type: "image_url",
+        image_url: { url: `data:image/png;base64,${pngB64}` },
+      }));
+      expect(() => extractMultimodalPayload([{ role: "user", content: tooManyParts }])).toThrow(/max 10/i);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("streams incremental textDelta chunks live via onProgress and repairs unbalanced code fences in brief mode", async () => {
+    expect(closeUnbalancedCodeFence("```ts\nconst x = 1;")).toBe("```ts\nconst x = 1;\n```");
+    expect(closeUnbalancedCodeFence("```ts\nconst x = 1;\n```")).toBe("```ts\nconst x = 1;\n```");
+
+    let savedProgress: ((p: { stage: string; textDelta?: string }) => void) | undefined;
+    const submitAsk = vi.fn().mockImplementation(async (opts: { onProgress?: (p: { stage: string; textDelta?: string }) => void }) => {
+      savedProgress = opts.onProgress;
+      return {
+        ok: true,
+        job: {
+          jobId: "fast_stream_1",
+          status: "running",
+          transport: "fast_rpc",
+          requestedModel: "Neon",
+          durationMs: 10,
+          feature: "default",
+          isolation: "temporary",
+          temporaryActive: true,
+          conversationId: null,
+          turnIndex: 0,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          session: { status: "generating", url: "", conversationId: null, title: null, currentModel: "Neon", connectionMode: "extension" },
+        },
+      };
+    });
+    const pollJobs = vi.fn().mockImplementation(async () => {
+      savedProgress?.({ stage: "streaming", textDelta: "Part 1 " });
+      savedProgress?.({ stage: "streaming", textDelta: "Part 2 " });
+      savedProgress?.({ stage: "streaming", textDelta: "Part 3" });
+      return [
+        {
+          jobId: "fast_stream_1",
+          status: "completed",
+          transport: "fast_rpc",
+          requestedModel: "Neon",
+          durationMs: 80,
+          feature: "default",
+          isolation: "temporary",
+          temporaryActive: true,
+          conversationId: null,
+          turnIndex: 0,
+          startedAt: Date.now() - 80,
+          updatedAt: Date.now(),
+          session: { status: "ready", url: "", conversationId: null, title: null, currentModel: "Neon", connectionMode: "extension" },
+          response: {
+            markdown: "Part 1 Part 2 Part 3 Tail!",
+            plainText: "Part 1 Part 2 Part 3 Tail!",
+            truncated: false,
+            totalChars: 26,
+            codeBlocks: [],
+          },
+        },
+      ];
+    });
+    const fakeDriver = { getDiagnostics: () => ({ extensionConnected: true }) } as unknown as ExtensionDriver;
+    const fakeJobManager = { submitAsk, pollJobs, pollJob: vi.fn() } as unknown as JobManager;
+    const handler = createOpenAiCompatHandler(fakeDriver, fakeJobManager);
+    const server = createHttpServer((req, res) => {
+      void handler(req, res);
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const sseRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-fast",
+          stream: true,
+          messages: [{ role: "user", content: "Stream test" }],
+        }),
+      });
+      expect(sseRes.status).toBe(200);
+      const sseText = await sseRes.text();
+      const contents: string[] = [];
+      for (const line of sseText.split("\n")) {
+        if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+        const frame = JSON.parse(line.slice(6)) as { choices?: Array<{ delta?: { content?: string } }> };
+        const c = frame.choices?.[0]?.delta?.content;
+        if (c) contents.push(c);
+      }
+      expect(contents).toEqual(["Part 1 ", "Part 2 ", "Part 3", " Tail!"]);
+      expect(contents.join("")).toBe("Part 1 Part 2 Part 3 Tail!");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("rejects conflicting model preset alias vs body.preset (400) and resolves omitted model + preset cleanly", async () => {
+    const submitAsk = vi.fn(async () => ({
+      ok: true,
+      job: {
+        jobId: "cross_preset_ok",
+        status: "completed",
+        transport: "fast_rpc",
+        requestedModel: "Auto",
+        durationMs: 20,
+        feature: "default",
+        isolation: "temporary",
+        temporaryActive: true,
+        conversationId: null,
+        turnIndex: 0,
+        startedAt: Date.now() - 20,
+        updatedAt: Date.now(),
+        session: { status: "ready", url: "", conversationId: null, title: null, currentModel: "Carbon", connectionMode: "extension" },
+        response: { markdown: "OK audit", plainText: "OK audit", truncated: false, totalChars: 8, codeBlocks: [] },
+      },
+    }));
+    const fakeDriver = { getDiagnostics: () => ({ extensionConnected: true }) } as unknown as ExtensionDriver;
+    const fakeJobManager = { submitAsk, pollJobs: vi.fn(), pollJob: vi.fn() } as unknown as JobManager;
+    const handler = createOpenAiCompatHandler(fakeDriver, fakeJobManager);
+    const server = createHttpServer((req, res) => {
+      void handler(req, res);
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const conflictRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-preset:vision_audit",
+          preset: "security_audit",
+          messages: [{ role: "user", content: "audit me" }],
+        }),
+      });
+      expect(conflictRes.status).toBe(400);
+      expect(submitAsk).not.toHaveBeenCalled();
+
+      const okRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preset: "security_audit",
+          messages: [{ role: "user", content: "audit me" }],
+        }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(submitAsk).toHaveBeenCalledTimes(1);
+      const callArg = (submitAsk.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+      expect(callArg.crossReview).toBe(true);
+      expect(callArg.timeoutMs).toBe(420_000);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("handles SSE prefix divergence (shorter/rewritten final markdown) without mid-string slicing", async () => {
+    let progressCb: ((p: RpcProgressEvent) => void) | undefined;
+    const submitAsk = vi.fn(async (opts: { onProgress?: (p: RpcProgressEvent) => void }) => {
+      progressCb = opts.onProgress;
+      return {
+        ok: true,
+        job: {
+          jobId: "fast_diverge_1",
+          status: "running",
+          transport: "fast_rpc",
+          requestedModel: "Neon",
+          durationMs: 10,
+          feature: "default",
+          isolation: "temporary",
+          temporaryActive: true,
+          conversationId: null,
+          turnIndex: 0,
+          startedAt: Date.now(),
+          updatedAt: Date.now(),
+          session: { status: "generating", url: "", conversationId: null, title: null, currentModel: "Neon", connectionMode: "extension" },
+        },
+      };
+    });
+    const pollJobs = vi.fn(async () => {
+      progressCb?.({ stage: "streaming", textDelta: "Draft long preliminary text" });
+      return [
+        {
+          jobId: "fast_diverge_1",
+          status: "completed",
+          transport: "fast_rpc",
+          requestedModel: "Neon",
+          durationMs: 50,
+          feature: "default",
+          isolation: "temporary",
+          temporaryActive: true,
+          conversationId: null,
+          turnIndex: 0,
+          startedAt: Date.now() - 50,
+          updatedAt: Date.now(),
+          session: { status: "ready", url: "", conversationId: null, title: null, currentModel: "Neon", connectionMode: "extension" },
+          response: {
+            markdown: "Final revised answer",
+            plainText: "Final revised answer",
+            truncated: false,
+            totalChars: 20,
+            codeBlocks: [],
+          },
+        },
+      ];
+    });
+    const fakeDriver = { getDiagnostics: () => ({ extensionConnected: true }) } as unknown as ExtensionDriver;
+    const fakeJobManager = { submitAsk, pollJobs, pollJob: vi.fn() } as unknown as JobManager;
+    const handler = createOpenAiCompatHandler(fakeDriver, fakeJobManager);
+    const server = createHttpServer((req, res) => {
+      void handler(req, res);
+    });
+    try {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const sseRes = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-fast", stream: true, messages: [{ role: "user", content: "revise" }] }),
+      });
+      expect(sseRes.status).toBe(200);
+      const sseText = await sseRes.text();
+      const contents: string[] = [];
+      for (const line of sseText.split("\n")) {
+        if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+        const frame = JSON.parse(line.slice(6)) as { choices?: Array<{ delta?: { content?: string } }> };
+        if (frame.choices?.[0]?.delta?.content) contents.push(frame.choices[0].delta.content);
+      }
+      expect(contents.join("")).toBe("Draft long preliminary text\n\nFinal revised answer");
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));

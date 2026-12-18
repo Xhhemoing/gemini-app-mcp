@@ -221,3 +221,36 @@ it("surfaces Neon R2 cross-review highlights before collapsible details so inlin
   expect(idxDetails).toBeGreaterThan(idxHighlights);
   expect(merged.markdown).toContain("Fixed race condition");
 });
+
+it("supports bilingual Cross-Review Delta headings, compactOnly mode, and file-anchor preservation on large diffs", () => {
+  const longDiff = [
+    "diff --git a/src/first.ts b/src/first.ts",
+    "a".repeat(13_000),
+    "diff --git a/src/middle-bug.ts b/src/middle-bug.ts",
+    "b".repeat(13_000),
+    "diff --git a/src/last.ts b/src/last.ts",
+    "c".repeat(2_000),
+  ].join("\n");
+  const prompt = buildCrossCritiquePrompt({
+    originalPrompt: "Audit this English diff strictly in English.",
+    selfModel: "Carbon",
+    peerModel: "Neon",
+    ownDraft: longDiff,
+    peerDraft: "Peer notes on src/middle-bug.ts",
+  });
+  expect(prompt).toContain("Cross-Review Delta");
+  expect(prompt).toContain("diff --git a/src/middle-bug.ts b/src/middle-bug.ts");
+
+  const r2NeonFull = `${"Detailed Neon prose ".repeat(250)}\n\n### Cross-Review Delta\n- Caught middle-file LFI bug\n- Kept strict English output`;
+  const compact = mergeCrossReviewFinalMarkdown({
+    r1Carbon: "R1C",
+    r1Neon: "R1N",
+    r2Carbon: "Carbon executive verdict body.",
+    r2Neon: r2NeonFull,
+    compactOnly: true,
+  });
+  expect(compact.degraded).toBe(false);
+  expect(compact.markdown).toContain("Caught middle-file LFI bug");
+  expect(compact.markdown).not.toContain("<details>");
+  expect(compact.markdown.length).toBeLessThan(r2NeonFull.length);
+});

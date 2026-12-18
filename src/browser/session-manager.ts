@@ -19,18 +19,36 @@ export {
   type ActiveGenerationStopResult,
 };
 
-const VERIFICATION_OR_AUTH_URL_PATTERN =
-  /google\.com\/sorry|\/challenge\/|\/recaptcha\/|accounts\.google\.com|workspace\.google\.com/i;
-
-function isGeminiOrGateUrl(rawUrl: string, appUrl: string): boolean {
-  if (isConfiguredOrigin(rawUrl, appUrl)) return true;
-  if (VERIFICATION_OR_AUTH_URL_PATTERN.test(rawUrl)) return true;
+export function isTrustedAuthGateUrl(rawUrl: string): boolean {
   try {
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    return host === "gemini.google.com";
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host === "accounts.google.com" || host === "workspace.google.com") {
+      return true;
+    }
+    if ((host === "www.google.com" || host === "google.com") && /^\/sorry(?:\/|$)/i.test(parsed.pathname)) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
+}
+
+export function isGeminiOrGateUrl(rawUrl: string, appUrl: string): boolean {
+  if (isConfiguredOrigin(rawUrl, appUrl)) return true;
+  if (isTrustedAuthGateUrl(rawUrl)) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "https:" && parsed.hostname.toLowerCase() === "gemini.google.com";
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeUrlsInText(text: string): string {
+  return text.replace(/\b(?:https?|wss?):\/\/[^\s"'<>]+/gi, (matched) => sanitizeUrlForLogs(matched));
 }
 
 function channelFallbackOrder(preferred: BrowserChannel): BrowserChannel[] {
@@ -46,6 +64,7 @@ export class SessionManager {
   private page: Page | null = null;
   private ownsBrowser = false;
   private closing = false;
+  private shutdownPromise: Promise<void> | null = null;
   private pendingInit: Promise<unknown> | null = null;
   private activeGeneration: ActiveGenerationController | null = null;
 
@@ -142,23 +161,34 @@ export class SessionManager {
         pages.find((p) => p.url() === "about:blank") ??
         null;
 
+      const createdPage = !candidate;
       if (!candidate) {
         candidate = await this.context.newPage();
       }
 
+      try {
+        const currentUrl = candidate.url();
+        if (navigateIfNeeded && !isGeminiOrGateUrl(currentUrl, this.config.appUrl)) {
+          this.logger.info("Navigating to Gemini App", {
+            url: sanitizeUrlForLogs(this.config.appUrl),
+          });
+          await candidate.goto(this.config.appUrl, {
+            waitUntil: "domcontentloaded",
+            timeout: 30_000,
+          });
+        }
+        if (this.closing) {
+          throw new Error("SessionManager is shutting down.");
+        }
+      } catch (err) {
+        if (createdPage) {
+          await candidate.close().catch(() => {});
+        }
+        throw err;
+      }
+
       this.attachPageListeners(candidate);
       this.page = candidate;
-
-      const currentUrl = candidate.url();
-      if (navigateIfNeeded && !isGeminiOrGateUrl(currentUrl, this.config.appUrl)) {
-        this.logger.info("Navigating to Gemini App", {
-          url: sanitizeUrlForLogs(this.config.appUrl),
-        });
-        await candidate.goto(this.config.appUrl, {
-          waitUntil: "domcontentloaded",
-          timeout: 30_000,
-        });
-      }
 
       if (bringToFront) {
         await candidate.bringToFront().catch(() => {});
@@ -192,7 +222,7 @@ export class SessionManager {
         browser = await chromium.connectOverCDP(this.config.cdpUrl);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const sanitizedMsg = msg.replaceAll(this.config.cdpUrl, safeEndpoint);
+        const sanitizedMsg = sanitizeUrlsInText(msg.replaceAll(this.config.cdpUrl, safeEndpoint));
         throw new Error(`Failed connecting to CDP endpoint ${safeEndpoint}: ${sanitizedMsg}`);
       }
 
@@ -201,7 +231,28 @@ export class SessionManager {
         throw new Error("SessionManager is shutting down.");
       }
 
+      const existingContexts = browser.contexts();
+      const createdContext = existingContexts.length === 0;
+      let context: BrowserContext;
+      try {
+        context = existingContexts[0] ?? (await browser.newContext());
+      } catch (err) {
+        await browser.close().catch(() => {});
+        this.resetHandles();
+        throw err;
+      }
+
+      if (this.closing) {
+        if (createdContext) {
+          await context.close().catch(() => {});
+        }
+        await browser.close().catch(() => {});
+        this.resetHandles();
+        throw new Error("SessionManager is shutting down.");
+      }
+
       this.browser = browser;
+      this.context = context;
       this.ownsBrowser = false;
       browser.on("disconnected", () => {
         if (this.browser !== browser) return;
@@ -210,9 +261,6 @@ export class SessionManager {
         }
         this.resetHandles();
       });
-
-      const existingContexts = browser.contexts();
-      this.context = existingContexts[0] ?? (await browser.newContext());
       return;
     }
 
@@ -287,28 +335,30 @@ export class SessionManager {
   }
 
   async shutdown(): Promise<void> {
-    if (this.closing) return;
+    if (this.shutdownPromise) return this.shutdownPromise;
     this.closing = true;
-
-    if (this.activeGeneration) {
-      await this.activeGeneration.requestStop().catch(() => {});
-    }
-
-    if (this.pendingInit) {
-      await this.pendingInit.catch(() => {});
-    }
-
-    try {
-      if (this.ownsBrowser && this.context) {
-        this.logger.info("Closing owned persistent browser context.");
-        await this.context.close().catch(() => {});
-      } else if (!this.ownsBrowser && this.browser) {
-        // In CDP mode, NEVER close user's pages/context; detach only.
-        this.logger.info("Detaching from external CDP browser without closing user tabs.");
-        await this.browser.close().catch(() => {});
+    this.shutdownPromise = (async () => {
+      if (this.activeGeneration) {
+        await this.activeGeneration.requestStop().catch(() => {});
       }
-    } finally {
-      this.resetHandles();
-    }
+
+      if (this.pendingInit) {
+        await this.pendingInit.catch(() => {});
+      }
+
+      try {
+        if (this.ownsBrowser && this.context) {
+          this.logger.info("Closing owned persistent browser context.");
+          await this.context.close().catch(() => {});
+        } else if (!this.ownsBrowser && this.browser) {
+          // In CDP mode, NEVER close user's pages/context; detach only.
+          this.logger.info("Detaching from external CDP browser without closing user tabs.");
+          await this.browser.close().catch(() => {});
+        }
+      } finally {
+        this.resetHandles();
+      }
+    })();
+    return this.shutdownPromise;
   }
 }

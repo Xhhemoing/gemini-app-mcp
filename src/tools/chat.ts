@@ -155,6 +155,8 @@ export function registerChatTools(
         return okToolResult({
           ok: result.ok,
           jobId: job.jobId,
+          status: job.status,
+          ...(job.error ? { error: job.error } : {}),
           session: job.session,
           turnIndex: job.turnIndex,
           ...(job.response

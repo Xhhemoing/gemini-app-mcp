@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { CleanupQueue } from "../src/core/cleanup-queue.js";
+import { SessionStore } from "../src/core/session-store.js";
 
 const directories: string[] = [];
 async function fixture() {
@@ -56,4 +57,29 @@ it("backs up corrupt JSON before accepting new work", async () => {
   const backup = (await fs.readdir(dir)).find((entry) => entry.startsWith("cleanup-queue.json.corrupt."));
   expect(backup).toBeDefined();
   await expect(fs.readFile(path.join(dir, backup!), "utf8")).resolves.toBe("{broken");
+});
+
+it("SessionStore.sweepExpired re-checks protection after async beforeRemove and preserves newly leased sessions", async () => {
+  const { dir } = await fixture();
+  const store = new SessionStore(path.join(dir, "sessions.json"));
+  await store.upsert({
+    sessionKey: "active-race",
+    conversationId: "c_race",
+    url: "https://gemini.google.com/app/race",
+    title: "race",
+    lastModel: "Carbon",
+    lastFeature: "default",
+    origin: "mcp",
+  });
+  let leased = false;
+  const removed = await store.sweepExpired(
+    1,
+    Date.now() + 60_000,
+    () => leased,
+    async () => {
+      leased = true;
+    },
+  );
+  expect(removed).toEqual([]);
+  expect(await store.get("active-race")).not.toBeNull();
 });

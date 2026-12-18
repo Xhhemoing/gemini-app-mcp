@@ -10,9 +10,8 @@ export function registerNotebookAndTaskTools(
   server.registerTool(
     "gemini_list_notebooks",
     {
-      title: "List NotebookLM Notebooks",
-      description:
-        "Zero-tab list of NotebookLM notebooks linked to your Google account (via Gemini Web NXpLKc). Pass returned IDs to gemini_ask(notebookIds=[...]) to ground answers directly on your personal/project knowledge library.",
+      title: "List Notebooks",
+      description: "List linked NotebookLM notebooks zero-tab for gemini_ask(notebookIds).",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -23,7 +22,7 @@ export function registerNotebookAndTaskTools(
           .string()
           .regex(/^\d+$/)
           .optional()
-          .describe("Google multi-account slot index (e.g. '1')."),
+          .describe("Account slot index (optional)."),
       },
     },
     async ({ authUser }) => {
@@ -48,9 +47,8 @@ export function registerNotebookAndTaskTools(
   server.registerTool(
     "gemini_tasks",
     {
-      title: "Manage Gemini Scheduled Tasks",
-      description:
-        "Zero-tab management of Gemini App Scheduled Actions / Tasks (list, get, create, update, pause, resume, confirm, delete). Cloud-side recurring or scheduled prompts that run automatically on Google's servers with zero local CPU.",
+      title: "Scheduled Tasks",
+      description: "Manage Gemini Scheduled Tasks zero-tab (list/get/create/update/pause/resume/confirm/delete).",
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -59,91 +57,59 @@ export function registerNotebookAndTaskTools(
       inputSchema: {
         action: z
           .enum(["list", "get", "create", "update", "pause", "resume", "confirm", "delete"])
-          .default("list")
-          .describe("Task action to execute."),
-        taskId: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Task ID (required for get, update, pause, resume, confirm, delete)."),
-        prompt: z
-          .string()
-          .min(1)
-          .optional()
-          .describe("Prompt text executed on schedule (required for action='create'; optional for action='update')."),
-        title: z
-          .string()
-          .min(1)
-          .max(120)
-          .optional()
-          .describe("Optional short title (for action='create' or 'update')."),
-        hour: z
-          .number()
-          .int()
-          .min(0)
-          .max(23)
-          .optional()
-          .describe("Run hour 0-23 in local/specified timeZone (default 9 on create)."),
-        minute: z
-          .number()
-          .int()
-          .min(0)
-          .max(59)
-          .optional()
-          .describe("Run minute 0-59 (default 0 on create)."),
-        every: z
-          .number()
-          .int()
-          .min(1)
-          .max(365)
-          .optional()
-          .describe("Repeat interval count (default 1 on create)."),
+          .default("list"),
+        taskId: z.string().min(1).optional(),
+        prompt: z.string().min(1).optional(),
+        title: z.string().min(1).max(120).optional(),
+        hour: z.number().int().min(0).max(23).optional(),
+        minute: z.number().int().min(0).max(59).optional(),
+        every: z.number().int().min(1).max(365).optional(),
         unit: z
           .enum(["day", "week", "month", "year"])
           .optional()
-          .describe("Repeat interval unit (default 'day' on create)."),
+          .describe("Repeat unit (default 'day')."),
         daysOfWeek: z
           .array(z.number().int().min(1).max(7))
           .max(7)
           .optional()
-          .describe("Days of week (1=Monday .. 7=Sunday) for weekly schedules (defaults to today when unit='week')."),
+          .describe("Weekdays 1=Mon..7=Sun (for unit='week')."),
         repeatCount: z
           .number()
           .int()
           .min(1)
           .max(1000)
           .optional()
-          .describe("Optional maximum number of runs before auto-completing."),
+          .describe("Max runs before auto-completing."),
         timeZone: z
           .string()
           .min(1)
           .optional()
-          .describe("IANA time zone (e.g. 'Asia/Shanghai', 'America/Los_Angeles'; defaults to local system timezone)."),
+          .describe("IANA timezone (defaults to local)."),
         model: z
           .string()
           .min(1)
           .optional()
-          .describe("Optional model alias ('Neon', 'Carbon') or hex model ID to bind on action='create'."),
+          .describe("Model alias ('Neon'/'Carbon') or hex ID for create."),
         languageCode: z
           .string()
           .min(2)
           .max(16)
           .optional()
-          .describe("Optional BCP-47 language code (default 'en')."),
+          .describe("BCP-47 language code (default 'en')."),
         autoConfirm: z
           .boolean()
           .optional()
-          .describe("For action='create': automatically confirm the draft task so it becomes active immediately (default true)."),
+          .describe("Auto-confirm new task on create (default true)."),
         conversationId: z
           .string()
           .min(1)
           .optional()
-          .describe("Optional existing conversation ID to attach the scheduled task to."),
+          .describe("Attach task to an existing conversation ID."),
         authUser: z
           .string()
           .regex(/^\d+$/)
           .optional()
-          .describe("Google multi-account slot index (e.g. '1')."),
+          .describe("Account slot index (optional)."),
       },
     },
     async (args) => {

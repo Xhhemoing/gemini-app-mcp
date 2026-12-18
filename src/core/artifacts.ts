@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { canonicalizePath } from "../config.js";
@@ -111,25 +112,81 @@ const PACK_IGNORED_EXT_RE = /\.(?:min\.js|min\.css|map|snap|wasm|ico|ttf|woff|wo
 const PACK_SECRET_FILE_RE =
   /^(?:\.env.*|\.npmrc|\.pypirc|\.netrc|auth\.json|bridge\.json|local-config\.json|id_rsa(?:\..*)?|id_ed25519(?:\..*)?)$|\.(?:pem|key|p12|pfx|jks|keystore)$|(?:secret|credential|cookie)/i;
 
-function loadSimpleGitignoreMatcher(rootAbs: string): Promise<(rel: string, isDir: boolean) => boolean> {
+const PACK_SECRET_CONTENT_RE =
+  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{20,}\b|\bghp_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b|\bAIza[0-9A-Za-z_-]{35}\b|\bAKIA[0-9A-Z]{16}\b/;
+
+function matchGlobLinear(pattern: string, text: string): boolean {
+  const p = pattern.toLowerCase();
+  const s = text.toLowerCase();
+  let pi = 0;
+  let si = 0;
+  let starP = -1;
+  let starS = -1;
+  let starCrossSlash = false;
+  while (si < s.length) {
+    if (pi < p.length && p[pi] === "*") {
+      const isDouble = p[pi + 1] === "*";
+      while (pi < p.length && p[pi] === "*") pi++;
+      starP = pi;
+      starS = si;
+      starCrossSlash = isDouble;
+    } else if (pi < p.length && (p[pi] === "?" ? s[si] !== "/" : p[pi] === s[si])) {
+      pi++;
+      si++;
+    } else if (starP !== -1 && (starCrossSlash || s[starS] !== "/")) {
+      starS++;
+      si = starS;
+      pi = starP;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === "*") pi++;
+  return pi === p.length;
+}
+
+function decodeTextForSecretScan(buf: Buffer): string | null {
+  // Detect UTF-16LE / UTF-16BE BOM so UTF-16 config files are still secret-scanned
+  if (buf.byteLength >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString("utf16le");
+  }
+  if (buf.byteLength >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const raw = buf.subarray(2, buf.byteLength - ((buf.byteLength - 2) % 2));
+    return Buffer.from(raw).swap16().toString("utf16le");
+  }
+  if (isLikelyBinaryBuffer(buf)) return null;
+  return buf.toString("utf8");
+}
+
+function loadSimpleGitignoreMatcher(
+  dirAbs: string,
+): Promise<((rel: string, isDir: boolean) => boolean) | null> {
   return fs
-    .readFile(path.join(rootAbs, ".gitignore"), "utf8")
+    .readFile(path.join(dirAbs, ".gitignore"), "utf8")
     .then((raw) => {
       const dirNames = new Set<string>();
       const exactPaths = new Set<string>();
       const extSuffixes: string[] = [];
+      const baseGlobs: string[] = [];
+      const pathGlobs: string[] = [];
       for (const line of raw.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
         const clean = trimmed.replace(/^\/+/, "");
+        const hasWildcard = clean.includes("*") || clean.includes("?");
+        if (hasWildcard && clean.length > 160) continue;
         if (clean.endsWith("/")) {
           const d = clean.slice(0, -1);
-          if (d && !d.includes("*")) dirNames.add(d);
+          if (d && !d.includes("*") && !d.includes("?")) dirNames.add(d);
+          else if (d) (d.includes("/") ? pathGlobs : baseGlobs).push(d);
         } else if (clean.startsWith("*.")) {
           const suf = clean.slice(1).toLowerCase();
-          if (suf.length > 1 && !suf.includes("*")) extSuffixes.push(suf);
-        } else if (!clean.includes("*")) {
+          if (suf.length > 1 && !suf.includes("*") && !suf.includes("?")) extSuffixes.push(suf);
+          else baseGlobs.push(clean);
+        } else if (!hasWildcard) {
           exactPaths.add(clean);
+        } else {
+          (clean.includes("/") ? pathGlobs : baseGlobs).push(clean);
         }
       }
       return (rel: string, isDir: boolean) => {
@@ -137,10 +194,18 @@ function loadSimpleGitignoreMatcher(rootAbs: string): Promise<(rel: string, isDi
         if (isDir && (dirNames.has(base) || dirNames.has(rel) || exactPaths.has(rel))) return true;
         if (exactPaths.has(rel) || exactPaths.has(base)) return true;
         const lower = base.toLowerCase();
-        return extSuffixes.some((suf) => lower.endsWith(suf));
+        if (extSuffixes.some((suf) => lower.endsWith(suf))) return true;
+        if (baseGlobs.some((pat) => matchGlobLinear(pat, base))) return true;
+        if (pathGlobs.some((pat) => matchGlobLinear(pat, rel))) return true;
+        return false;
       };
     })
-    .catch(() => () => false);
+    .catch((err: unknown) => {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+      throw new Error(
+        `Failed to read .gitignore at "${path.join(dirAbs, ".gitignore")}": ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
 }
 
 const MAX_PACK_DEPTH = 6;
@@ -162,14 +227,41 @@ export async function packDirectoryToTextBundle(
 ): Promise<{ name: string; buffer: Buffer; includedFiles: number; skippedFiles: number }> {
   const rootAbs = path.resolve(dirPath);
   const maxBytes = options.maxBundleBytes ?? MAX_PACK_BUNDLE_BYTES;
-  const isGitIgnored = await loadSimpleGitignoreMatcher(rootAbs);
+  const rootMatcher = await loadSimpleGitignoreMatcher(rootAbs);
   const included: Array<{ rel: string; text: string }> = [];
   let totalBytes = 0;
   let skippedFiles = 0;
 
-  async function walk(currentDir: string, depth: number): Promise<void> {
+  type ScopedMatcher = { prefix: string; match: (rel: string, isDir: boolean) => boolean };
+  const initialMatchers: ScopedMatcher[] = rootMatcher ? [{ prefix: "", match: rootMatcher }] : [];
+
+  function matchesAnyGitignore(
+    matchers: readonly ScopedMatcher[],
+    rel: string,
+    isDir: boolean,
+  ): boolean {
+    for (const m of matchers) {
+      const subRel = m.prefix ? (rel.startsWith(`${m.prefix}/`) ? rel.slice(m.prefix.length + 1) : "") : rel;
+      if (subRel && m.match(subRel, isDir)) return true;
+    }
+    return false;
+  }
+
+  async function walk(
+    currentDir: string,
+    depth: number,
+    activeMatchers: readonly ScopedMatcher[],
+  ): Promise<void> {
     if (depth > MAX_PACK_DEPTH || included.length >= MAX_PACK_FILES || totalBytes >= maxBytes) {
       return;
+    }
+    let matchers = activeMatchers;
+    if (depth > 0) {
+      const subMatcher = await loadSimpleGitignoreMatcher(currentDir);
+      if (subMatcher) {
+        const dirRel = path.relative(rootAbs, currentDir).replace(/\\/g, "/");
+        matchers = [...activeMatchers, { prefix: dirRel, match: subMatcher }];
+      }
     }
     const entries = await fs.readdir(currentDir, { withFileTypes: true }).catch(() => []);
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -185,8 +277,8 @@ export async function packDirectoryToTextBundle(
       }
       const rel = path.relative(rootAbs, fullPath).replace(/\\/g, "/");
       if (entry.isDirectory()) {
-        if (PACK_IGNORED_DIRS.has(entry.name) || isGitIgnored(rel, true)) continue;
-        await walk(fullPath, depth + 1);
+        if (PACK_IGNORED_DIRS.has(entry.name) || matchesAnyGitignore(matchers, rel, true)) continue;
+        await walk(fullPath, depth + 1, matchers);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -194,7 +286,7 @@ export async function packDirectoryToTextBundle(
         PACK_SECRET_FILE_RE.test(entry.name) ||
         PACK_IGNORED_FILES.has(entry.name) ||
         PACK_IGNORED_EXT_RE.test(entry.name) ||
-        isGitIgnored(rel, false)
+        matchesAnyGitignore(matchers, rel, false)
       ) {
         skippedFiles++;
         continue;
@@ -209,16 +301,21 @@ export async function packDirectoryToTextBundle(
         skippedFiles++;
         continue;
       }
+      const text = buf.toString("utf8");
+      if (PACK_SECRET_CONTENT_RE.test(text)) {
+        skippedFiles++;
+        continue;
+      }
       if (totalBytes + buf.byteLength > maxBytes) {
         skippedFiles++;
         continue;
       }
-      included.push({ rel, text: buf.toString("utf8") });
+      included.push({ rel, text });
       totalBytes += buf.byteLength;
     }
   }
 
-  await walk(rootAbs, 0);
+  await walk(rootAbs, 0, initialMatchers);
   if (included.length === 0) {
     throw new Error(
       `Directory "${rootAbs}" contains no packable non-sensitive text/code files (skipped ${skippedFiles}). Pack binary/media files into a .zip or pass explicit file paths.`,
@@ -371,6 +468,12 @@ export async function prepareUploadFiles(
       );
     }
     const buf = await fs.readFile(abs);
+    const decodedForScan = decodeTextForSecretScan(buf);
+    if (decodedForScan !== null && PACK_SECRET_CONTENT_RE.test(decodedForScan)) {
+      throw new Error(
+        `Blocked sensitive file upload "${rawName}" (plaintext private key or API secret detected in file content).`,
+      );
+    }
     const ext = path.extname(abs).toLowerCase();
     // Gemini Web's BardChatUi / Scotty upload validator rejects raw .md/.markdown filenames
     // after chunk upload, while accepting .md.txt (text/plain) reliably.
@@ -402,17 +505,44 @@ export async function saveReportToFile(
 
   await fs.mkdir(path.dirname(safePath), { recursive: true });
   const buf = Buffer.from(content, "utf8");
-  const flag = options.overwrite ? "w" : "wx";
 
-  try {
-    await fs.writeFile(safePath, buf, { flag });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") {
-      throw new Error(
-        `Refusing to overwrite existing file at "${safePath}". Set overwriteSaveFile=true or choose a new path.`,
-      );
+  if (!options.overwrite) {
+    try {
+      await fs.writeFile(safePath, buf, { flag: "wx" });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new Error(
+          `Refusing to overwrite existing file at "${safePath}". Set overwriteSaveFile=true or choose a new path.`,
+        );
+      }
+      throw err;
     }
-    throw err;
+  } else {
+    // Atomic replace via unique sibling temp file so crashes/ENOSPC never
+    // leave a half-written report destroying the previous version, and keep
+    // restrictive permissions (0o600 or existing narrower mode) from creation.
+    const existingStat = await fs.stat(safePath).catch(() => null);
+    const targetMode = existingStat ? (existingStat.mode & 0o600) : 0o600;
+    const tmpPath = path.join(
+      path.dirname(safePath),
+      `.${path.basename(safePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`,
+    );
+    const handle = await fs.open(tmpPath, "wx", targetMode);
+    let closed = false;
+    try {
+      if (process.platform !== "win32") {
+        await handle.chmod(targetMode);
+      }
+      await handle.writeFile(buf);
+      await handle.sync();
+      await handle.close();
+      closed = true;
+      await fs.rename(tmpPath, safePath);
+    } catch (err) {
+      if (!closed) await handle.close().catch(() => {});
+      await fs.unlink(tmpPath).catch(() => {});
+      throw err;
+    }
   }
 
   return { savedPath: safePath, bytes: buf.byteLength };

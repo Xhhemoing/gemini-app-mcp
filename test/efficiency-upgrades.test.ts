@@ -136,14 +136,96 @@ describe("T3 audit efficiency upgrades (P0-1, P0-2, P1-1)", () => {
     }
   });
 
-  it("serializes concurrent Carbon asks with Semaphore(1) while allowing Neon fallback on Carbon error", async () => {
+  it.each([
+    ["4 Neon High", false, "MODEL_MISMATCH"],
+    ["4 Neon High", true, "MODEL_MISMATCH"],
+    [null, false, "MODEL_UNVERIFIED"],
+    ["unrecognized", false, "MODEL_UNVERIFIED"],
+  ] as const)("rejects %s (downgrade flag %s) before writing a Carbon answer", async (reportedModel, modelDowngraded, code) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-strict-"));
+    dirs.push(root);
+    const saveToFile = path.join(root, "answer.md");
+    const chunks: string[] = [];
+    const driver = makeMockDriver(root, async (req) => {
+      req.onProgress?.({ stage: "streaming", textDelta: "wrong", text: "wrong answer" });
+      return {
+        text: "wrong answer", reportedModel, modelDowngraded, requestedModel: "Neon",
+        conversationId: null, temporaryActive: true, url: "https://gemini.google.com/app",
+      };
+    });
+    const jm = new JobManager(driver, new SessionStore(path.join(root, "sessions.json")));
+    try {
+      const result = await jm.submitAsk({
+        prompt: "audit", model: "gemini-4-carbon-high", authUser: "1", saveToFile, wait: true,
+        onProgress: (p) => chunks.push(p.textDelta || p.text || ""),
+      });
+      expect(result.ok).toBe(false);
+      expect(result.job?.status).toBe("failed");
+      expect(result.job?.requestedModel).toBe("gemini-4-carbon-high");
+      expect(result.job?.error).toContain(code);
+      expect(chunks).toEqual([""]);
+      expect(result.job?.session.currentModel).toBe(reportedModel);
+      expect(result.job?.response).toBeUndefined();
+      await expect(fs.stat(saveToFile)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      jm.dispose();
+    }
+  });
+
+  it("rejects both downgraded slots asynchronously, including after restart", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-dual-"));
+    dirs.push(root);
+    const calls: string[] = [];
+    const driver = makeMockDriver(root, async (req) => {
+      calls.push(req.authUser + "/" + req.model);
+      return {
+        text: "not Carbon", requestedModel: "Carbon", reportedModel: "4 Neon High",
+        authUser: req.authUser, conversationId: null, temporaryActive: true,
+        url: "https://gemini.google.com/app",
+      };
+    });
+    driver.config.authUserPool = ["1", "2"];
+    const store = new SessionStore(path.join(root, "sessions.json"));
+    const jm = new JobManager(driver, store);
+    let id: string;
+    try {
+      const submitted = await jm.submitAsk({
+        prompt: "independent review", model: "Carbon", wait: false, isolation: "temporary",
+      });
+      id = submitted.job!.jobId;
+      const final = await jm.pollJob(id, { waitMs: 5000 });
+      expect(final.status).toBe("failed");
+      expect(final.error).toContain("MODEL_MISMATCH");
+      expect(final.modelDowngraded).toBe(true);
+      expect(final.response).toBeUndefined();
+      expect(calls.sort()).toEqual(["1/Carbon", "2/Carbon"]);
+      await jm.flushCleanup();
+    } finally {
+      jm.dispose();
+    }
+    const restarted = new JobManager(driver, store);
+    try {
+      const recovered = await restarted.pollJob(id, { waitMs: 0 });
+      expect(recovered.status).toBe("failed");
+      expect(recovered.error).toContain("MODEL_MISMATCH");
+      expect(recovered.requestedModel).toBe("Carbon");
+      expect(recovered.session.currentModel).toBe("4 Neon High");
+      expect(calls).toHaveLength(2);
+    } finally {
+      restarted.dispose();
+    }
+  });
+
+  it("runs concurrent Carbon asks in parallel and never substitutes Neon on error", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-carbon-"));
     dirs.push(root);
     let activeCarbon = 0;
     let peakCarbon = 0;
     let carbonAttempts = 0;
+    const models: Array<string | undefined> = [];
 
     const driver = makeMockDriver(root, async (req) => {
+      models.push(req.model);
       if (req.model === "Carbon") {
         activeCarbon += 1;
         peakCarbon = Math.max(peakCarbon, activeCarbon);
@@ -179,25 +261,26 @@ describe("T3 audit efficiency upgrades (P0-1, P0-2, P1-1)", () => {
     const store = new SessionStore(path.join(root, "sessions.json"));
     const jm = new JobManager(driver, store);
     try {
-      // 1. Two concurrent Carbon calls must serialize (peakCarbon === 1)
+      // 1. Two concurrent Carbon calls execute in parallel with no local concurrency ceiling (peakCarbon >= 2)
       const [a, b] = await Promise.all([
         jm.submitAsk({ prompt: "job-1", model: "Carbon", crossReview: false, wait: true }),
         jm.submitAsk({ prompt: "job-2", model: "Carbon", crossReview: false, wait: true }),
       ]);
       expect(a.ok).toBe(true);
       expect(b.ok).toBe(true);
-      expect(peakCarbon).toBe(1);
+      expect(peakCarbon).toBeGreaterThanOrEqual(2);
 
-      // 2. Carbon error transparently retries once on Neon
+      // 2. Explicit model requests must keep the original error and never submit a Neon job.
       const fb = await jm.submitAsk({
         prompt: "FORCE_FAIL_CARBON",
         model: "Carbon",
         crossReview: false,
         wait: true,
       });
-      expect(fb.ok).toBe(true);
-      expect(fb.job?.fallbackReason).toBe("CARBON_TO_NEON_FALLBACK");
-      expect(fb.job?.response?.markdown).toContain("Neon fallback ok");
+      expect(models).toEqual(["Carbon", "Carbon", "Carbon"]);
+      expect(fb.ok).toBe(false);
+      expect(fb.job?.error).toContain("FAST_MODEL_SELECTOR");
+      expect(fb.job?.response).toBeUndefined();
     } finally {
       jm.dispose();
     }

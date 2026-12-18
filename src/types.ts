@@ -136,24 +136,44 @@ export interface RpcProgressEvent {
   stage: string;
   textChars?: number;
   thoughtChars?: number;
+  textDelta?: string;
+  text?: string;
   elapsedMs?: number;
   cid?: string;
   authUser?: string;
   keepalive?: boolean;
 }
 
+export interface UsageWindowPace {
+  actualPercent: number;
+  expectedPercent: number | null;
+  deltaPercent: number | null;
+  paceRatio: number | null;
+  elapsedSeconds: number | null;
+  remainingSeconds: number | null;
+  windowStartAt: string | null;
+  windowExpired: boolean;
+  safeHourlyBudgetPct: number | null;
+  status: "under" | "on_pace" | "ahead" | "critical" | "unknown";
+}
+
 export interface UsageWindow {
   name: string;
   poolType: string;
   percentUsed: number;
+  percentUsedExact?: number;
   resetsAt?: string;
   spanSeconds: number;
+  pace?: UsageWindowPace;
 }
 
 export interface UsageSnapshot {
   ok: boolean;
   subscriptionTier?: string | null;
+  accountIdentity?: string;
   windows: UsageWindow[];
+  overageCreditsRemaining?: number;
+  useOverageAiCredits?: boolean;
   fetchedAt: number;
   cached?: boolean;
   error?: string;
@@ -188,6 +208,7 @@ export interface AppConfig {
   appUrl: string;
   authUser?: string;
   authUserPool?: string[];
+  primarySlot?: string;
   userDataDir: string;
   cdpUrl?: string;
   browserChannel: BrowserChannel;

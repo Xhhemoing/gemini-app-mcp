@@ -2,39 +2,58 @@ import crypto from "node:crypto";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { AsyncMutex } from "./primitives.js";
+import { DurableJobLedger, decodeStatelessTaskHandle } from "./job-ledger.js";
 import type { GeminiDriver } from "../drivers/types.js";
+import { updateBridgeAccountConfig } from "../extension/bridge.js";
 import {
   CleanupQueue,
-  extractCanonicalConversationId,
   normalizeConversationId,
   type CleanupRecord,
   type VerifyCleanupRecord,
 } from "./cleanup-queue.js";
 import type {
-  CanvasArtifact,
-  CodeBlock,
   ExtractedResponse,
   FailedImageArtifact,
+  SavedImageArtifact,
   GeminiFeature,
   IsolationMode,
   RpcProgressEvent,
-  SavedImageArtifact,
   SessionSnapshot,
   SourceLink,
-  StreamProbe,
 } from "../types.js";
+import { classifyReportedModelRank } from "./slot-model-catalog.js";
+import { prepareUploadFiles } from "./artifacts.js";
+import { finalizeExtraction, stripGeminiCites } from "./markdown.js";
 import {
-  extractMarkdownH2Outline,
-  prepareUploadFiles,
-  saveGeneratedImages,
-  saveReportToFile,
-  stripInlineDataImageBase64,
-  truncateMarkdown,
-} from "./artifacts.js";
-import { finalizeExtraction, renderFullReportMarkdown, stripGeminiCites } from "./markdown.js";
+  authUserFromUrl,
+  classifyFastFallbackReason,
+  cleanFastMarkdown,
+  errorMessage,
+  extractCodeBlocksFromMarkdown,
+  extractOrphanMarkers,
+  isCarbonModelName,
+  isGatedSession,
+  isLikelyAsyncKickoffPreamble,
+  isPollReady,
+  isTerminalJobStatus,
+  maybeInlineSmallTextFilesForFast,
+  requestedConversationId,
+  resolveDefaultMaxResponseChars,
+  resolveTurnIndex,
+  sameAuthUser,
+  sleepForPoll,
+  waitForFastPoll,
+  type DeepResearchRuntime,
+} from "./job-helpers.js";
+import {
+  formatJobSnapshot,
+  materializeJobArtifacts,
+  toJobSummaryEntry,
+} from "./job-snapshot-artifacts.js";
 import {
   buildCrossCritiquePrompt,
   mergeCrossReviewFinalMarkdown,
+  resolveCrossReviewExecutionMode,
   type CrossReviewState,
 } from "./cross-review.js";
 import type { ManagedSessionRecord, SessionStore } from "./session-store.js";
@@ -43,140 +62,20 @@ import {
   type SlotCapabilityPublicSummary,
 } from "./slot-capabilities.js";
 
-export type JobStatus =
-  | "running"
-  | "awaiting_research_plan"
-  | "completed"
-  | "stopped"
-  | "timed_out"
-  | "quota_limited"
-  | "gated"
-  | "failed";
+import type {
+  JobStatus,
+  AskOptions,
+  JobSummaryEntry,
+  CleanupPolicy,
+  JobCleanup,
+  SessionDeletion,
+  ConversationReference,
+  JobSnapshot,
+  JobTransport,
+} from "./job-types.js";
+export type { JobStatus, AskOptions, JobSummaryEntry, JobTransport, JobSnapshot } from "./job-types.js";
 
-export interface AskOptions {
-  prompt: string;
-  files?: string[];
-  model?: string;
-  gemId?: string;
-  notebookIds?: string[];
-  feature?: GeminiFeature;
-  isolation?: IsolationMode;
-  sessionKey?: string;
-  conversationId?: string;
-  newChat?: boolean;
-  keepInHistory?: boolean;
-  allowActiveTabReuse?: boolean;
-  authUser?: string;
-  wait?: boolean;
-  researchPlanAction?: "auto_confirm" | "pause";
-  includeThoughts?: boolean;
-  includeSources?: boolean;
-  saveToFile?: string;
-  overwriteSaveFile?: boolean;
-  downloadImagesDir?: string;
-  includeImagesInline?: boolean;
-  maxResponseChars?: number;
-  disableCarbonFallback?: boolean;
-  skipAutoCache?: boolean;
-  timeoutMs?: number;
-  syncWaitCapMs?: number;
-  crossReview?: boolean;
-  onProgress?: (progress: RpcProgressEvent) => void;
-}
-
-export interface JobSummaryEntry {
-  jobId: string;
-  status: JobStatus;
-  phase: JobSnapshot["phase"];
-  stage?: string;
-  transport: JobTransport;
-  model: string | null;
-  feature: GeminiFeature;
-  elapsedMs: number;
-  updatedAgoMs: number;
-  textChars?: number;
-  thoughtChars?: number;
-  saveToFile?: string;
-  savedFile?: { path: string; bytes: number };
-  conversationId: string | null;
-  error?: string;
-}
-
-export type JobTransport = "fast_rpc" | "dom";
-
-type CleanupPolicy = "auto_delete" | "keep" | "session_ttl" | "unmanaged";
-interface JobCleanup {
-  policy: CleanupPolicy;
-  remoteDeleted: boolean;
-  queued?: boolean;
-  error?: string;
-}
-
-interface SessionDeletion {
-  deleted: boolean;
-  remoteDeleted: boolean;
-  queued?: boolean;
-  skippedReason?: "active_job" | "user_bound";
-}
-
-interface ConversationReference {
-  sessionKey?: string;
-  conversationId?: string | null;
-  authUser?: string;
-}
-
-export interface JobSnapshot {
-  jobId: string;
-  status: JobStatus;
-  phase?: "kickoff" | "awaiting_research_plan" | "cloud_researching" | "generating" | "completed" | "stopped" | "failed" | "timed_out" | "quota_limited" | "gated";
-  recommendedPollSec?: number;
-  transport?: JobTransport;
-  fallbackReason?: string;
-  requestedModel?: string | null;
-  modelDowngraded?: boolean;
-  feature: GeminiFeature;
-  isolation: IsolationMode;
-  temporaryActive: boolean;
-  sessionKey?: string;
-  conversationId: string | null;
-  turnIndex: number | null;
-  startedAt: number;
-  updatedAt: number;
-  durationMs: number;
-  progress?: {
-    stage: string;
-    textChars?: number;
-    thoughtChars?: number;
-    elapsedMs: number;
-  };
-  suspiciousShortReply?: boolean;
-  crossReview?: CrossReviewState;
-  session: SessionSnapshot;
-  cleanup?: JobCleanup;
-  response?: {
-    markdown: string;
-    plainText?: string;
-    truncated: boolean;
-    totalChars: number;
-    outline?: string[];
-    thoughts?: string;
-    codeBlocks: CodeBlock[];
-    sources?: SourceLink[];
-    canvas?: CanvasArtifact;
-    savedFile?: { path: string; bytes: number };
-    savedFileError?: string;
-    savedImages?: SavedImageArtifact[];
-    failedImages?: FailedImageArtifact[];
-    inlineImages?: Array<{ mimeType: string; base64: string }>;
-    uiBanner?: string;
-    stoppedEarly: boolean;
-    timedOut: boolean;
-    partial?: boolean;
-  };
-  error?: string;
-}
-
-interface InternalJobState {
+export interface InternalJobState {
   jobId: string;
   status: JobStatus;
   transport: JobTransport;
@@ -187,24 +86,7 @@ interface InternalJobState {
   fastPromise?: Promise<void>;
   crossReview?: CrossReviewState;
   crossChildJobIds?: Set<string>;
-  fastResearchPlanCursor?: {
-    conversationId: string;
-    responseId: string;
-    choiceId: string;
-    confirmQuery: string;
-    model?: string;
-    gemId?: string;
-    authUser?: string;
-    deadline: number;
-    onProgress?: (progress: RpcProgressEvent) => void;
-  };
-  drPlanConfirmed?: boolean;
-  drConfirmedAt?: number;
-  drCloudDetached?: boolean;
-  drLastDetachCheckAt?: number;
-  drLastPlanCheckAt?: number;
-  drConfirmQuery?: string;
-  cloudDeadline?: number;
+  dr: DeepResearchRuntime;
   submitPromise?: ReturnType<GeminiDriver["submitPrompt"]>;
   cleanup: JobCleanup;
   disposable: boolean;
@@ -221,6 +103,8 @@ interface InternalJobState {
   temporaryActive: boolean;
   sessionKey?: string;
   authUser?: string;
+  accountIdentity?: string;
+  recoveryHandle?: string;
   prevUserCount: number;
   prevResponseCount: number;
   prevLastResponseHtmlLength: number;
@@ -232,6 +116,7 @@ interface InternalJobState {
   progressTextChars?: number;
   progressThoughtChars?: number;
   suspiciousShortReply?: boolean;
+  actionCardRequired?: { url: string | null; message: string };
   deadlineTimer?: NodeJS.Timeout;
   includeThoughts: boolean;
   includeSources: boolean;
@@ -271,84 +156,11 @@ interface InternalJobState {
 }
 
 const MAX_RETAINED_TERMINAL_JOBS = 25;
-const MAX_CONCURRENT_DOM_JOBS = 4;
+const MAX_CONCURRENT_DOM_JOBS = Number.POSITIVE_INFINITY;
 const MIN_DOM_FALLBACK_BUDGET_MS = 15_000;
 const SYNC_WAIT_SOFT_CAP_MS = 135_000;
-const MAX_INLINE_TEXT_FILE_BYTES = 64 * 1024;
-const MAX_INLINE_TEXT_TOTAL_BYTES = 128 * 1024;
 const RECENT_JOB_WINDOW_MS = 10 * 60_000;
-const DEFAULT_INLINE_MAX_RESPONSE_CHARS = 12_000;
-const DEFAULT_SAVED_FILE_PREVIEW_CHARS = 2_500;
-const AUTO_CACHE_THRESHOLD_CHARS = 2_000;
 const AUTH_SLOT_COOLDOWN_MS = 5 * 60_000;
-
-function isCarbonModelName(model?: string): boolean {
-  const trimmed = (model ?? "").trim();
-  if (!trimmed) return true; // default single-model is Carbon
-  return /carbon|pro|thinking/i.test(trimmed);
-}
-
-function resolveDefaultMaxResponseChars(opts: Pick<AskOptions, "maxResponseChars" | "saveToFile">): number {
-  if (typeof opts.maxResponseChars === "number") return opts.maxResponseChars;
-  return opts.saveToFile ? DEFAULT_SAVED_FILE_PREVIEW_CHARS : DEFAULT_INLINE_MAX_RESPONSE_CHARS;
-}
-
-const ASYNC_KICKOFF_PREAMBLE_RE =
-  /已解压|启动并行|正在后台|完成后将汇总|稍后将汇总|并行逐模块|正在分析并稍后|i['’]ve unpacked|starting parallel|launched parallel|running in the background|will summarize once|once finished|putting your report together|ok,\s*starting now/i;
-
-const INLINEABLE_TEXT_EXT_RE =
-  /\.(?:md|markdown|txt|ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cpp|h|cs|rb|php|swift|kt|sql|vue|svelte|sh|ps1|toml|json|yaml|yml|xml|html|css|log)$/i;
-
-function isLikelyAsyncKickoffPreamble(markdown: string): boolean {
-  const trimmed = markdown.trim();
-  if (!trimmed || trimmed.length >= 220) return false;
-  return ASYNC_KICKOFF_PREAMBLE_RE.test(trimmed);
-}
-
-function maybeInlineSmallTextFilesForFast(
-  prompt: string,
-  files: readonly Awaited<ReturnType<typeof prepareUploadFiles>>[number][],
-): { prompt: string; remainingFiles: typeof files; inlinedNames: string[] } {
-  if (files.length === 0) return { prompt, remainingFiles: files, inlinedNames: [] };
-  let totalBytes = 0;
-  for (const f of files) {
-    if (f.bytes > MAX_INLINE_TEXT_FILE_BYTES) {
-      return { prompt, remainingFiles: files, inlinedNames: [] };
-    }
-    const isCsv = /\.csv$|\.tsv$/i.test(f.name) || f.mimeType === "text/csv" || f.mimeType === "text/tab-separated-values";
-    if (isCsv) {
-      return { prompt, remainingFiles: files, inlinedNames: [] };
-    }
-    const isTextLike =
-      INLINEABLE_TEXT_EXT_RE.test(f.name) ||
-      f.mimeType.startsWith("text/") ||
-      f.mimeType === "application/json" ||
-      f.mimeType === "application/xml";
-    if (!isTextLike) {
-      return { prompt, remainingFiles: files, inlinedNames: [] };
-    }
-    totalBytes += f.bytes;
-    if (totalBytes > MAX_INLINE_TEXT_TOTAL_BYTES) {
-      return { prompt, remainingFiles: files, inlinedNames: [] };
-    }
-  }
-  const blocks: string[] = [];
-  const inlinedNames: string[] = [];
-  for (const f of files) {
-    const buf = Buffer.from(f.base64, "base64");
-    if (buf.includes(0)) {
-      return { prompt, remainingFiles: files, inlinedNames: [] };
-    }
-    const text = buf.toString("utf8");
-    inlinedNames.push(f.name);
-    blocks.push(`--- ATTACHED FILE: ${f.name} ---\n${text}\n--- END FILE: ${f.name} ---`);
-  }
-  return {
-    prompt: `${prompt}\n\n${blocks.join("\n\n")}`,
-    remainingFiles: [],
-    inlinedNames,
-  };
-}
 const STALE_JOB_LEASE_TTL_MS = 15 * 60_000;
 const TIMED_OUT_LEASE_TTL_MS = 60_000;
 const DELETE_BATCH_SIZE = 25;
@@ -357,145 +169,6 @@ const FRESH_NOT_FOUND_RETRY_MS = 6_000;
 const VERIFY_FIRST_DELAY_MS = 8_000;
 const VERIFY_SECOND_DELAY_MS = 18_000;
 const VERIFY_INITIAL_CHECKS = 2;
-
-function requestedConversationId(raw?: string): string | null {
-  return extractCanonicalConversationId(raw);
-}
-
-function authUserFromUrl(url: string): string | undefined {
-  if (!url.startsWith("https://gemini.google.com/")) return undefined;
-  return url.match(/^https:\/\/gemini\.google\.com\/u\/(\d+)\//)?.[1];
-}
-
-function sameAuthUser(a?: string, b?: string): boolean {
-  const normA = a && a !== "0" ? a : "0";
-  const normB = b && b !== "0" ? b : "0";
-  return normA === normB;
-}
-
-const ORPHAN_CID_RE = /\s*\[MCP_ORPHAN_CID:([a-zA-Z0-9_-]+)\]/g;
-const ORPHAN_AUTH_RE = /\s*\[MCP_ORPHAN_AUTH_USER:(\d+)\]/g;
-
-function extractOrphanMarkers(rawMessage: string): {
-  cleanMessage: string;
-  orphanIds: string[];
-  authUser?: string;
-} {
-  const orphanIds: string[] = [];
-  let authUser: string | undefined;
-  ORPHAN_CID_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = ORPHAN_CID_RE.exec(rawMessage)) !== null) {
-    const id = normalizeConversationId(match[1]);
-    if (id && !orphanIds.includes(id)) orphanIds.push(id);
-  }
-  ORPHAN_AUTH_RE.lastIndex = 0;
-  while ((match = ORPHAN_AUTH_RE.exec(rawMessage)) !== null) {
-    authUser = match[1];
-  }
-  const cleanMessage = rawMessage
-    .replace(ORPHAN_CID_RE, "")
-    .replace(ORPHAN_AUTH_RE, "")
-    .trim();
-  return { cleanMessage, orphanIds, authUser };
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-const FAST_CODE_MARKER_RE =
-  /```([a-zA-Z0-9_+#.-]+)\?code_(?:reference|stdout)&code_event_index=\d+/g;
-const FENCED_CODE_BLOCK_RE = /```([a-zA-Z0-9_+#.-]*)\n([\s\S]*?)```/g;
-
-function cleanFastMarkdown(rawText: string): string {
-  // Preserve cloud Python code execution blocks and stdout as clean standard fenced blocks.
-  return stripGeminiCites(rawText.replace(FAST_CODE_MARKER_RE, "```$1")).trim();
-}
-
-function classifyFastFallbackReason(msg: string): string | null {
-  if (msg.includes("FAST_PATH_SKIP:")) return "FAST_PATH_SKIP";
-  if (msg.includes("FAST_MODEL_UNSUPPORTED:")) return "FAST_MODEL_UNSUPPORTED";
-  if (msg.includes("FAST_UPLOAD_FALLBACK:")) return "FAST_UPLOAD_FALLBACK";
-  if (msg.includes("FAST_PROTOCOL_MISMATCH:")) return "FAST_PROTOCOL_MISMATCH";
-  if (msg.includes("FAST_TRANSPORT_UNAVAILABLE:")) return "FAST_TRANSPORT_UNAVAILABLE";
-  if (msg.includes("CURSOR_STALE:")) return "CURSOR_STALE";
-  if (/Unknown extension RPC method.*"fast_generate"/i.test(msg)) return "FAST_RPC_UNSUPPORTED";
-  return null;
-}
-
-function extractCodeBlocksFromMarkdown(md: string): CodeBlock[] {
-  const blocks: CodeBlock[] = [];
-  FENCED_CODE_BLOCK_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = FENCED_CODE_BLOCK_RE.exec(md)) !== null) {
-    blocks.push({
-      language: (match[1] || "").trim().toLowerCase(),
-      code: match[2].replace(/\r\n/g, "\n").replace(/\n$/, ""),
-    });
-  }
-  return blocks;
-}
-
-function isTerminalJobStatus(status: JobStatus): boolean {
-  return (
-    status === "completed" ||
-    status === "stopped" ||
-    status === "quota_limited" ||
-    status === "failed"
-  );
-}
-
-function isPollReady(status: JobStatus): boolean {
-  return isTerminalJobStatus(status) ||
-    status === "awaiting_research_plan" || status === "timed_out" || status === "gated";
-}
-
-function isGatedSession(session: SessionSnapshot): boolean {
-  return (
-    session.status === "needs_login" ||
-    session.status === "needs_human_verification" ||
-    session.status === "disconnected"
-  );
-}
-
-function resolveTurnIndex(
-  probe: StreamProbe,
-  prevUserCount: number,
-  prevResponseCount: number,
-  prevLastHtmlLength: number,
-): number | null {
-  if (probe.responseCount > prevResponseCount) {
-    return probe.responseCount - 1;
-  }
-  if (
-    probe.responseCount > 0 &&
-    probe.userCount > prevUserCount &&
-    probe.lastHtmlLength !== prevLastHtmlLength
-  ) {
-    return probe.responseCount - 1;
-  }
-  return null;
-}
-
-async function sleepForPoll(ms: number, signal: AbortSignal): Promise<void> {
-  try {
-    await delay(ms, undefined, { signal });
-  } catch (err) {
-    if (!signal.aborted) throw err;
-  }
-}
-
-async function waitForFastPoll(settled: Promise<unknown>, waitMs: number, signal?: AbortSignal): Promise<void> {
-  const timer = new AbortController();
-  const cancelTimer = () => timer.abort();
-  signal?.addEventListener("abort", cancelTimer, { once: true });
-  try {
-    if (!signal?.aborted) await Promise.race([settled, sleepForPoll(waitMs, timer.signal)]);
-  } finally {
-    cancelTimer();
-    signal?.removeEventListener("abort", cancelTimer);
-  }
-}
 
 /**
  * Coordinates the single-tab TurnLease across synchronous (`wait: true`) and
@@ -514,11 +187,12 @@ export class JobManager {
   private readonly pendingAsks = new Set<ConversationReference>();
   private readonly draining = new AsyncMutex();
   private readonly verifying = new AsyncMutex();
-  private readonly carbonSemaphore = new AsyncMutex();
+  private readonly jobLedger: DurableJobLedger;
   private readonly maintenanceTimer: NodeJS.Timeout;
   private verifyTimer: NodeJS.Timeout | null = null;
   private retryCleanupTimer: NodeJS.Timeout | null = null;
   private readonly disconnectMaintenance?: () => void;
+  private readonly disconnectAccountPrefs?: () => void;
   private maintenanceTail: Promise<void> = Promise.resolve();
   private maintenanceError?: string;
   private disposed = false;
@@ -530,7 +204,8 @@ export class JobManager {
   private markAuthSlotQuotaCooldown(slot: string | undefined): void {
     if (!slot) return;
     const pool = this.driver.config?.authUserPool;
-    if (!pool || pool.length <= 1) return;
+    const hasMulti = (pool && pool.length > 1) || this.slotRouter.hasMultipleSignedInOrConfiguredSlots();
+    if (!hasMulti) return;
     this.authSlotCooldownUntil.set(slot, Date.now() + AUTH_SLOT_COOLDOWN_MS);
   }
 
@@ -545,13 +220,169 @@ export class JobManager {
     return this.slotRouter.selectBestDefaultSlot(2);
   }
 
+  getAccountPoolConfig(): {
+    authUser: string | null;
+    authUserPool: string[];
+    primarySlot: string | null;
+    routingMode: "primary" | "quota_proportional";
+    disabledSlots: string[];
+  } {
+    const authUser = this.driver.config?.authUser?.trim() || null;
+    const primarySlot = this.driver.config?.primarySlot?.trim() || null;
+    const authUserPool = Array.isArray(this.driver.config?.authUserPool)
+      ? [...this.driver.config.authUserPool]
+      : [];
+    return {
+      authUser,
+      authUserPool,
+      primarySlot,
+      routingMode: primarySlot ? "primary" : "quota_proportional",
+      disabledSlots: this.slotRouter.getDisabledSlots(),
+    };
+  }
+
+  async setAccountPool(
+    pool: string[] | null,
+    opts?: { persist?: boolean; syncExtension?: boolean },
+  ): Promise<{
+    authUser: string | null;
+    authUserPool: string[];
+    primarySlot: string | null;
+    routingMode: "primary" | "quota_proportional";
+    disabledSlots: string[];
+    persisted: boolean;
+  }> {
+    const normalized: string[] = [];
+    if (Array.isArray(pool)) {
+      for (const raw of pool) {
+        const clean = String(raw ?? "").trim();
+        if (!clean) continue;
+        if (!/^\d+$/.test(clean)) {
+          throw new Error(`Invalid account slot "${raw}". Expected non-negative integer like "0" or "1".`);
+        }
+        if (!normalized.includes(clean)) normalized.push(clean);
+      }
+    }
+    this.driver.config.authUserPool = normalized.length > 0 ? normalized : undefined;
+
+    let persisted = false;
+    if (opts?.persist !== false && this.driver.config.bridgeConfigPath) {
+      await updateBridgeAccountConfig(this.driver.config.bridgeConfigPath, {
+        authUserPool: normalized.length > 0 ? normalized : [],
+      });
+      persisted = true;
+    }
+    if (opts?.syncExtension !== false) {
+      this.driver.syncAccountPrefs?.({ authUserPool: normalized });
+    }
+    return { ...this.getAccountPoolConfig(), persisted };
+  }
+
+  async setPrimaryAccount(
+    primarySlot: string | null,
+    opts?: { persist?: boolean; syncExtension?: boolean },
+  ): Promise<{
+    authUser: string | null;
+    authUserPool: string[];
+    primarySlot: string | null;
+    routingMode: "primary" | "quota_proportional";
+    disabledSlots: string[];
+    persisted: boolean;
+  }> {
+    const clean = typeof primarySlot === "string" ? primarySlot.trim() : "";
+    if (clean && !/^\d+$/.test(clean)) {
+      throw new Error(`Invalid primary slot "${primarySlot}". Expected non-negative integer like "0" or "1".`);
+    }
+    this.driver.config.primarySlot = clean || undefined;
+
+    let persisted = false;
+    if (opts?.persist !== false && this.driver.config.bridgeConfigPath) {
+      await updateBridgeAccountConfig(this.driver.config.bridgeConfigPath, {
+        primarySlot: clean || null,
+      });
+      persisted = true;
+    }
+    if (opts?.syncExtension !== false) {
+      this.driver.syncAccountPrefs?.({ primarySlot: clean || null });
+    }
+    return { ...this.getAccountPoolConfig(), persisted };
+  }
+
+  async setDefaultAccount(
+    authUser: string | null,
+    opts?: { persist?: boolean },
+  ): Promise<{
+    authUser: string | null;
+    authUserPool: string[];
+    primarySlot: string | null;
+    routingMode: "primary" | "quota_proportional";
+    disabledSlots: string[];
+    persisted: boolean;
+  }> {
+    const clean = typeof authUser === "string" ? authUser.trim() : "";
+    if (clean && !/^\d+$/.test(clean)) {
+      throw new Error(`Invalid account slot "${authUser}". Expected non-negative integer like "0" or "1".`);
+    }
+    this.driver.config.authUser = clean || undefined;
+
+    let persisted = false;
+    if (opts?.persist !== false && this.driver.config.bridgeConfigPath) {
+      await updateBridgeAccountConfig(this.driver.config.bridgeConfigPath, {
+        authUser: clean || null,
+      });
+      persisted = true;
+    }
+    return { ...this.getAccountPoolConfig(), persisted };
+  }
+
+  setAccountEnabled(authUser: string, enabled: boolean): {
+    authUser: string;
+    enabled: boolean;
+    disabledSlots: string[];
+  } {
+    const clean = authUser.trim();
+    if (!clean || !/^\d+$/.test(clean)) {
+      throw new Error(`Invalid account slot "${authUser}". Expected non-negative integer like "0" or "1".`);
+    }
+    if (enabled) {
+      this.slotRouter.enableSlot(clean);
+    } else {
+      this.slotRouter.disableSlot(clean);
+    }
+    return {
+      authUser: clean,
+      enabled,
+      disabledSlots: this.slotRouter.getDisabledSlots(),
+    };
+  }
+
+  resetAccountCooldown(authUser?: string): { cleared: string } {
+    const clean = authUser?.trim();
+    if (clean && !/^\d+$/.test(clean)) {
+      throw new Error(`Invalid account slot "${authUser}". Expected non-negative integer like "0" or "1".`);
+    }
+    if (clean) {
+      this.authSlotCooldownUntil.delete(clean);
+      this.slotRouter.clearSlotPenalties(clean);
+      return { cleared: clean };
+    }
+    this.authSlotCooldownUntil.clear();
+    this.slotRouter.clearSlotPenalties();
+    return { cleared: "all" };
+  }
+
   constructor(
     private readonly driver: GeminiDriver,
     private readonly sessionStore: SessionStore,
     private readonly cleanupQueue = new CleanupQueue(
       driver.config.cleanupQueuePath ?? path.join(path.dirname(sessionStore.filePath), "cleanup-queue.json"),
     ),
+    ledgerPathOverride?: string,
   ) {
+    this.jobLedger = new DurableJobLedger(
+      ledgerPathOverride ?? path.join(path.dirname(sessionStore.filePath), "jobs-ledger.json"),
+      driver.config.extensionToken,
+    );
     this.slotRouter = new SlotCapabilityRouter(
       driver,
       (slot) => this.inFlightAuthSlotCounts.get(slot) ?? 0,
@@ -567,12 +398,27 @@ export class JobManager {
     };
     this.maintenanceTimer = setInterval(scheduleMaintenance, 60_000);
     this.maintenanceTimer.unref();
-    this.disconnectMaintenance = driver.onConnected?.(() => scheduleMaintenance(true));
+    this.disconnectMaintenance = driver.onConnected?.(() => {
+      driver.syncAccountPrefs?.({
+        primarySlot: driver.config.primarySlot ?? null,
+        ...(Array.isArray(driver.config.authUserPool) ? { authUserPool: driver.config.authUserPool } : {}),
+      });
+      scheduleMaintenance(true);
+    });
+    this.disconnectAccountPrefs = driver.onAccountPrefs?.((prefs) => {
+      if (prefs.primarySlot !== undefined) {
+        void this.setPrimaryAccount(prefs.primarySlot, { persist: true, syncExtension: false }).catch(() => {});
+      }
+      if (prefs.authUserPool !== undefined) {
+        void this.setAccountPool(prefs.authUserPool, { persist: true, syncExtension: false }).catch(() => {});
+      }
+    });
     if (driver.isConnected?.()) scheduleMaintenance(true);
   }
 
   dispose(): void {
     this.disposed = true;
+    this.disconnectAccountPrefs?.();
     clearInterval(this.maintenanceTimer);
     if (this.verifyTimer) {
       clearTimeout(this.verifyTimer);
@@ -602,7 +448,10 @@ export class JobManager {
 
   async flushCleanup(timeoutMs = 1_500): Promise<void> {
     await Promise.race([
-      this.cleanupQueue.flush().catch(() => {}),
+      Promise.all([
+        this.cleanupQueue.flush().catch(() => {}),
+        this.jobLedger.flush().catch(() => {}),
+      ]),
       delay(timeoutMs),
     ]);
   }
@@ -675,7 +524,10 @@ export class JobManager {
       const ttl = this.driver.config.sessionTtlMs ?? 86_400_000;
       if (ttl > 0) {
         await this.sessionStore.sweepExpired(ttl, Date.now(), (record) => this.isProtected(record), async (records) => {
-          for (const record of records) await this.queueSessionDeletion(record, "session_expired");
+          for (const record of records) {
+            if (this.isProtected(record)) continue;
+            await this.queueSessionDeletion(record, "session_expired");
+          }
         });
       }
       await this.drainCleanupQueue(undefined, reconnected);
@@ -1312,36 +1164,13 @@ export class JobManager {
 
   getJobSummaries(): { activeJobs: JobSummaryEntry[]; recentJobs: JobSummaryEntry[] } {
     const now = Date.now();
-    const toSummary = (job: InternalJobState): JobSummaryEntry => {
-      const snap = this.formatSnapshot(job, 200);
-      return {
-        jobId: job.jobId,
-        status: job.status,
-        phase: snap.phase,
-        ...(job.progressStage ? { stage: job.progressStage } : {}),
-        transport: job.transport,
-        model: job.session.currentModel ?? job.requestedModel ?? null,
-        feature: job.feature,
-        elapsedMs: snap.durationMs,
-        updatedAgoMs: Math.max(0, now - job.updatedAt),
-        ...(typeof job.progressTextChars === "number" ? { textChars: job.progressTextChars } : {}),
-        ...(typeof job.progressThoughtChars === "number"
-          ? { thoughtChars: job.progressThoughtChars }
-          : {}),
-        ...(job.saveToFile ? { saveToFile: job.saveToFile } : {}),
-        ...(job.savedFile ? { savedFile: job.savedFile } : {}),
-        conversationId: job.session.conversationId,
-        ...(job.error ? { error: job.error } : {}),
-      };
-    };
-
     const activeJobs: JobSummaryEntry[] = [];
     const recentTerminal: Array<{ updatedAt: number; entry: JobSummaryEntry }> = [];
     for (const job of this.jobs.values()) {
       if (this.activeFastJobIds.has(job.jobId) || this.activeDomJobIds.has(job.jobId)) {
-        activeJobs.push(toSummary(job));
+        activeJobs.push(toJobSummaryEntry(job, now));
       } else if (now - job.updatedAt <= RECENT_JOB_WINDOW_MS) {
-        recentTerminal.push({ updatedAt: job.updatedAt, entry: toSummary(job) });
+        recentTerminal.push({ updatedAt: job.updatedAt, entry: toJobSummaryEntry(job, now) });
       }
     }
     recentTerminal.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -1523,135 +1352,26 @@ export class JobManager {
     }
   }
 
+  private isCarbonSlotCongested(_authUser?: string): boolean {
+    return false;
+  }
+
+  private pickIdleAlternativeCarbonSlot(preferredAuthUser?: string): string | undefined {
+    return preferredAuthUser ?? this.driver.config?.authUser;
+  }
+
   private formatSnapshot(job: InternalJobState, maxCharsOverride?: number): JobSnapshot {
-    const maxChars = maxCharsOverride ?? job.maxResponseChars;
-    const durationFrozen =
-      isTerminalJobStatus(job.status) || job.status === "timed_out" || job.status === "gated";
-    const durationMs = Math.max(
-      0,
-      (durationFrozen ? job.updatedAt : Math.max(job.updatedAt, Date.now())) - job.startedAt,
-    );
-    let responseObj: JobSnapshot["response"];
-
-    if (job.extracted || job.uiBanner || isTerminalJobStatus(job.status) || job.status === "timed_out") {
-      const ext = job.extracted ?? {
-        markdown: "",
-        plainText: "",
-        codeBlocks: [],
-        sources: [],
-        images: [],
-      };
-      const truncated = truncateMarkdown(ext.markdown, maxChars);
-      const inlineImages =
-        job.includeImagesInline && ext.images.length > 0
-          ? ext.images
-              .filter((img) => Boolean(img.base64))
-              .map((img) => ({
-                mimeType: img.mimeType || "image/png",
-                base64: img.base64!,
-              }))
-          : undefined;
-
-      const outline =
-        job.savedFile && truncated.truncated ? extractMarkdownH2Outline(ext.markdown, 10) : [];
-      responseObj = {
-        markdown: truncated.text,
-        truncated: truncated.truncated,
-        totalChars: truncated.totalChars,
-        ...(outline.length > 0 ? { outline } : {}),
-        ...(ext.thoughts ? { thoughts: ext.thoughts } : {}),
-        codeBlocks: ext.codeBlocks,
-        ...(job.includeSources && ext.sources.length > 0 ? { sources: ext.sources } : {}),
-        ...(ext.canvas ? { canvas: ext.canvas } : {}),
-        ...(job.savedFile ? { savedFile: job.savedFile } : {}),
-        ...(job.savedFileError ? { savedFileError: job.savedFileError } : {}),
-        ...(job.savedImages ? { savedImages: job.savedImages } : {}),
-        ...(job.failedImages && job.failedImages.length > 0
-          ? { failedImages: job.failedImages }
-          : {}),
-        ...(inlineImages && inlineImages.length > 0 ? { inlineImages } : {}),
-        ...(job.uiBanner ? { uiBanner: job.uiBanner } : {}),
-        stoppedEarly: job.status === "stopped",
-        timedOut: job.status === "timed_out",
-        ...(job.partial ? { partial: true } : {}),
-      };
-    }
-
-    const phase: JobSnapshot["phase"] =
-      job.status === "running"
-        ? job.drCloudDetached
-          ? "cloud_researching"
-          : job.feature === "deep_research" && !job.drPlanConfirmed
-            ? "kickoff"
-            : "generating"
-        : job.status;
-    const recommendedPollSec =
-      job.status === "running"
-        ? phase === "cloud_researching"
-          ? 60
-          : phase === "kickoff"
-            ? 15
-            : job.progressStage === "thinking" ||
-                job.progressStage === "requesting" ||
-                job.progressStage?.startsWith("cross_")
-              ? 15
-              : 5
-        : 0;
-
-    return {
-      jobId: job.jobId,
-      status: job.status,
-      phase,
-      recommendedPollSec,
-      transport: job.transport,
-      ...(job.fallbackReason ? { fallbackReason: job.fallbackReason } : {}),
-      ...(job.requestedModel ? { requestedModel: job.requestedModel } : {}),
-      ...(job.modelDowngraded ? { modelDowngraded: true } : {}),
-      feature: job.feature,
-      isolation: job.isolation,
-      temporaryActive: job.temporaryActive,
-      ...(job.sessionKey ? { sessionKey: job.sessionKey } : {}),
-      conversationId: job.session.conversationId,
-      turnIndex: job.turnIndex,
-      startedAt: job.startedAt,
-      updatedAt: job.updatedAt,
-      durationMs,
-      ...(job.progressStage
-        ? {
-            progress: {
-              stage: job.progressStage,
-              ...(typeof job.progressTextChars === "number"
-                ? { textChars: job.progressTextChars }
-                : {}),
-              ...(typeof job.progressThoughtChars === "number"
-                ? { thoughtChars: job.progressThoughtChars }
-                : {}),
-              elapsedMs: durationMs,
-            },
-          }
-        : {}),
-      ...(job.suspiciousShortReply ? { suspiciousShortReply: true } : {}),
-      ...(job.crossReview
-        ? {
-            crossReview: {
-              ...job.crossReview,
-              r1: { ...job.crossReview.r1 },
-              r2: { ...job.crossReview.r2 },
-            },
-          }
-        : {}),
-      session: job.session,
-      ...(responseObj ? { response: responseObj } : {}),
-      cleanup: job.cleanup,
-      ...(job.error ? { error: job.error } : {}),
-    };
+    return formatJobSnapshot(job, maxCharsOverride);
   }
 
   private async materializeArtifactsOnce(job: InternalJobState): Promise<void> {
     if (job.artifactsPromise) return job.artifactsPromise;
     if (!job.extracted) return;
     const extracted = job.extracted;
-    job.artifactsPromise = this.materializeArtifacts(job, extracted);
+    job.artifactsPromise = materializeJobArtifacts(job, extracted, {
+      outputRoot: this.driver.config.outputRoot,
+      autoCacheDir: this.resolveAutoCacheDir(),
+    });
     return job.artifactsPromise;
   }
 
@@ -1660,106 +1380,6 @@ export class JobManager {
       return path.join(this.driver.config.outputRoot, ".gemini-cache");
     }
     return path.join(path.dirname(this.sessionStore.filePath), "cache");
-  }
-
-  private async materializeArtifacts(job: InternalJobState, extracted: ExtractedResponse): Promise<void> {
-    if (extracted.markdown && extracted.markdown.includes("data:image/")) {
-      try {
-        const imgDir = job.downloadImagesDir
-          ? job.downloadImagesDir
-          : job.saveToFile
-            ? path.dirname(path.resolve(job.saveToFile))
-            : this.resolveAutoCacheDir();
-        const stripped = await stripInlineDataImageBase64(extracted.markdown, imgDir, job.jobId, {
-          outputRoot: this.driver.config.outputRoot,
-        });
-        extracted.markdown = stripped.markdown;
-        if (stripped.savedImages.length > 0) {
-          job.savedImages = [...(job.savedImages ?? []), ...stripped.savedImages];
-        }
-      } catch {
-        // Non-fatal: keep original markdown if disk extraction fails
-      }
-    }
-
-    if (
-      !job.saveToFile &&
-      !job.explicitMaxResponseChars &&
-      !job.skipAutoCache &&
-      extracted.markdown.length > AUTO_CACHE_THRESHOLD_CHARS
-    ) {
-      try {
-        const stamp = new Date().toISOString().slice(0, 10);
-        const autoPath = path.join(this.resolveAutoCacheDir(), `${stamp}-${job.jobId}.md`);
-        const fullReport = renderFullReportMarkdown({
-          markdown: extracted.markdown,
-          thoughts: extracted.thoughts,
-          canvas: extracted.canvas,
-          sources: job.includeSources ? extracted.sources : undefined,
-          model: job.session.currentModel,
-          conversationUrl: job.disposable ? undefined : job.session.url,
-        });
-        const saved = await saveReportToFile(autoPath, fullReport, {
-          outputRoot: this.driver.config.outputRoot,
-          overwrite: true,
-        });
-        job.savedFile = { path: saved.savedPath, bytes: saved.bytes };
-        job.maxResponseChars = Math.min(job.maxResponseChars, AUTO_CACHE_THRESHOLD_CHARS);
-      } catch {
-        // Non-fatal: fall back to normal inline truncation
-      }
-    }
-
-    if (job.saveToFile) {
-      try {
-        const fullReport = renderFullReportMarkdown({
-          markdown: extracted.markdown,
-          thoughts: extracted.thoughts,
-          canvas: extracted.canvas,
-          sources: job.includeSources ? extracted.sources : undefined,
-          model: job.session.currentModel,
-          conversationUrl: job.disposable ? undefined : job.session.url,
-        });
-        const saved = await saveReportToFile(job.saveToFile, fullReport, {
-          outputRoot: this.driver.config.outputRoot,
-          overwrite: job.overwriteSaveFile,
-        });
-        job.savedFile = { path: saved.savedPath, bytes: saved.bytes };
-      } catch (err) {
-        job.savedFileError = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    if (job.downloadImagesDir && extracted.images.length > 0) {
-      try {
-        const imgResult = await saveGeneratedImages(
-          extracted.images,
-          job.downloadImagesDir,
-          job.jobId,
-          { outputRoot: this.driver.config.outputRoot },
-        );
-        job.savedImages = imgResult.saved;
-        job.failedImages = imgResult.failed;
-      } catch (err) {
-        job.failedImages = [
-          {
-            url: job.downloadImagesDir,
-            reason: err instanceof Error ? err.message : String(err),
-          },
-        ];
-      }
-    } else if (job.includeImagesInline && extracted.images.length > 0) {
-      const failedInline = extracted.images
-        .filter((img) => !img.base64)
-        .map((img) => ({
-          url: img.url,
-          reason: img.extractionError || "missing_image_bytes",
-        }));
-      if (failedInline.length > 0) {
-        job.failedImages = failedInline;
-      }
-    }
-    if (!job.includeImagesInline) extracted.images = [];
   }
 
   private async syncSessionStore(job: InternalJobState, terminal = false): Promise<void> {
@@ -1814,9 +1434,18 @@ export class JobManager {
     }
     const startedAt = Date.now();
     const feature: GeminiFeature = opts.feature ?? "default";
+    const strictCarbon = feature === "default" && isCarbonModelName(opts.model);
+    const requestedNeon = feature === "default" && /\bneon\b/i.test(opts.model ?? "");
     const jobId = `fast_${crypto.randomBytes(6).toString("hex")}`;
+    // Long / async recoverable tasks avoid wire-level `isTemporaryChat` (which Google permanently
+    // destroys on SW/network disconnect) while `deferTemporaryDelete` + `CleanupQueue` WAL still
+    // guarantees 0-residue remote deletion upon harvest unless user explicitly pinned `isolation="temporary"`.
+    const recoverableAsyncOrLong =
+      opts.isolation !== "temporary" && (opts.wait === false || ctx.deadline - startedAt > 300_000);
     const temporary =
-      feature === "deep_research" || feature === "canvas" ? false : ctx.isolation === "temporary";
+      feature === "deep_research" || feature === "canvas" || recoverableAsyncOrLong
+        ? false
+        : ctx.isolation === "temporary";
     const deferTemporaryDelete =
       ctx.disposable && typeof this.driver.deleteConversations === "function";
     const sessionRecord = ctx.existingSession;
@@ -1870,8 +1499,10 @@ export class JobManager {
 
     const job: InternalJobState = {
       jobId,
+      requestedModel: opts.model ?? null,
       status: "running",
       transport: "fast_rpc",
+      dr: {},
       cleanup: { policy: ctx.cleanupPolicy, remoteDeleted: false },
       disposable: ctx.disposable,
       targetConversationId: sessionRecord?.conversationId ?? null,
@@ -1881,6 +1512,7 @@ export class JobManager {
       temporaryActive: temporary,
       sessionKey: opts.sessionKey,
       authUser: effectiveAuthUser,
+      accountIdentity: this.slotRouter.getAccountIdentity(effectiveAuthUser),
       prevUserCount: 0,
       prevResponseCount: 0,
       prevLastResponseHtmlLength: 0,
@@ -1904,7 +1536,7 @@ export class JobManager {
         url: sessionRecord?.url ?? this.driver.config.appUrl,
         conversationId: sessionRecord?.conversationId ?? null,
         title: sessionRecord?.title ?? null,
-        currentModel: opts.model ?? sessionRecord?.lastModel ?? null,
+        currentModel: strictCarbon ? null : opts.model ?? sessionRecord?.lastModel ?? null,
         temporaryActive: temporary,
         connectionMode: this.driver.connectionMode,
       },
@@ -1968,6 +1600,22 @@ export class JobManager {
     > => {
       this.jobs.set(jobId, job);
       this.activeFastJobIds.add(jobId);
+      void this.jobLedger
+        .upsert({
+          jobId,
+          acceptState: "QUEUED_LOCAL",
+          status: "running",
+          feature,
+          requestedModel: opts.model,
+          authUser: effectiveAuthUser,
+          accountIdentity: this.slotRouter.getAccountIdentity(effectiveAuthUser),
+          disposable: ctx.disposable,
+          saveToFile: opts.saveToFile,
+          overwriteSaveFile: Boolean(opts.overwriteSaveFile),
+          maxResponseChars: job.maxResponseChars,
+          startedAt,
+        })
+        .catch(() => {});
       const trackedAuthSlot = effectiveAuthUser;
       if (trackedAuthSlot) {
         this.inFlightAuthSlotCounts.set(
@@ -1978,15 +1626,41 @@ export class JobManager {
       let followUpNow = false;
       let isNewSessionTurn1 = Boolean(opts.sessionKey && !sessionRecord);
       let watchdogFired = false;
+      let receivedReply = false;
       const handleProgress = (p: RpcProgressEvent) => {
         if (p.authUser !== undefined && !job.authUser) {
           job.authUser = p.authUser;
         }
         if (p.cid) {
           const earlyCid = normalizeConversationId(p.cid);
-          if (earlyCid && !followUpNow && (ctx.disposable || isNewSessionTurn1)) {
-            job.remoteConversationId = earlyCid;
-            this.trackJobWal(job, earlyCid, p.authUser ?? job.authUser);
+          if (earlyCid) {
+            if (!job.session.conversationId) {
+              job.session.conversationId = earlyCid;
+              const slot = p.authUser ?? job.authUser ?? this.driver.config.authUser;
+              const baseUrl =
+                slot && slot !== "0"
+                  ? `https://gemini.google.com/u/${slot}/app/${earlyCid}`
+                  : `https://gemini.google.com/app/${earlyCid}`;
+              if (!job.session.url || !job.session.url.includes(earlyCid)) {
+                job.session.url = baseUrl;
+              }
+            }
+            if (!followUpNow && (ctx.disposable || isNewSessionTurn1)) {
+              job.remoteConversationId = earlyCid;
+              this.trackJobWal(job, earlyCid, p.authUser ?? job.authUser);
+            }
+            void this.jobLedger
+              .upsert({
+                jobId,
+                acceptState: "ACCEPTED_REMOTE",
+                conversationId: earlyCid,
+                authUser: p.authUser ?? job.authUser,
+                accountIdentity: job.accountIdentity,
+              })
+              .then((rec) => {
+                if (rec.recoveryHandle) job.recoveryHandle = rec.recoveryHandle;
+              })
+              .catch(() => {});
           }
         }
         if (isTerminalJobStatus(job.status)) return;
@@ -1994,7 +1668,9 @@ export class JobManager {
         if (p.stage) job.progressStage = p.stage;
         if (typeof p.textChars === "number") job.progressTextChars = p.textChars;
         if (typeof p.thoughtChars === "number") job.progressThoughtChars = p.thoughtChars;
-        opts.onProgress?.(p);
+        // Do not stream unverified text to clients before the final model frame.
+        if (p.cid || p.textDelta || p.text || p.textChars || p.thoughtChars) receivedReply = true;
+        opts.onProgress?.(strictCarbon || requestedNeon ? { ...p, text: undefined, textDelta: undefined } : p);
       };
       const hardWatchdogMs = Math.max(8_000, ctx.deadline - Date.now() + 8_000);
       job.deadlineTimer = setTimeout(() => {
@@ -2037,13 +1713,13 @@ export class JobManager {
           feature === "default" && ctx.preparedFiles.length > 0
             ? maybeInlineSmallTextFilesForFast(opts.prompt, ctx.preparedFiles)
             : { prompt: opts.prompt, remainingFiles: ctx.preparedFiles, inlinedNames: [] };
-        const runFastGenerateOnce = (targetAuthUser?: string, modelOverride?: string) =>
+        const runFastGenerateOnce = (targetAuthUser?: string) =>
           this.driver.fastGenerate!({
             jobId,
             prompt: fastInput.prompt,
             ...(feature !== "default" ? { feature } : {}),
             ...(feature === "deep_research" ? { researchPlanAction: opts.researchPlanAction ?? "auto_confirm" } : {}),
-            model: modelOverride ?? opts.model,
+            model: opts.model,
             ...(opts.gemId ? { gemId: opts.gemId } : {}),
             ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
             temporary,
@@ -2062,57 +1738,67 @@ export class JobManager {
             onProgress: handleProgress,
           });
 
-        const useCarbonLock = feature === "default" && isCarbonModelName(opts.model);
-        const executeWithCarbonGuard = async (targetAuthUser?: string) => {
-          if (!useCarbonLock) {
-            return runFastGenerateOnce(targetAuthUser);
-          }
-          try {
-            return await this.carbonSemaphore.runExclusive(
-              async () => {
-                if (watchdogFired || job.stopController.signal.aborted || job.status === "stopped") {
-                  throw new Error("FAST_CANCELLED: cancelled while awaiting Carbon queue");
-                }
-                return runFastGenerateOnce(targetAuthUser);
-              },
-              Math.max(25_000, ctx.deadline - Date.now()),
-            );
-          } catch (carbonErr) {
-            const cMsg = errorMessage(carbonErr);
-            const canFallbackToNeon =
-              !opts.disableCarbonFallback &&
+        // The router may change accounts, never the model on a failed generation.
+        let res: Awaited<ReturnType<typeof runFastGenerateOnce>>;
+        try {
+          res = await runFastGenerateOnce(resolvedAuthUser);
+        } catch (firstSlotErr) {
+          const firstMsg = errorMessage(firstSlotErr);
+          const isNeedsLogin = firstMsg.includes("NEEDS_LOGIN:");
+          const isQuotaLimited = firstMsg.includes("QUOTA_LIMITED:");
+          if ((isNeedsLogin || isQuotaLimited) && resolvedAuthUser) {
+            if (isNeedsLogin) {
+              this.slotRouter.recordSlotSignedOut(resolvedAuthUser, firstMsg);
+            } else {
+              this.markAuthSlotQuotaCooldown(resolvedAuthUser);
+            }
+            if (
+              !opts.authUser &&
+              !opts.sessionKey &&
+              !opts.conversationId &&
               !watchdogFired &&
-              !job.stopController.signal.aborted &&
-              !cMsg.includes("NEEDS_LOGIN:") &&
-              !cMsg.includes("QUOTA_LIMITED:") &&
-              !cMsg.includes("FAST_CANCELLED:") &&
-              ctx.deadline - Date.now() >= 25_000;
-            if (!canFallbackToNeon) {
-              throw carbonErr;
+              !job.stopController.signal.aborted
+            ) {
+              const altDecision = await this.slotRouter.resolveSlotForAsk({
+                model: opts.model,
+                feature,
+                excludeSlots: [resolvedAuthUser],
+              });
+              if (altDecision.authUser && altDecision.authUser !== resolvedAuthUser) {
+                const prevAuthUser = job.authUser;
+                job.authUser = altDecision.authUser;
+                try {
+                  res = await runFastGenerateOnce(altDecision.authUser);
+                } catch (retryErr) {
+                  job.authUser = prevAuthUser;
+                  throw retryErr;
+                }
+              } else {
+                throw firstSlotErr;
+              }
+            } else {
+              throw firstSlotErr;
             }
-            const parsedOrphans = extractOrphanMarkers(cMsg);
-            if (parsedOrphans.orphanIds.length > 0 && (ctx.disposable || isNewSessionTurn1)) {
-              await enqueueAndDrainOrphans(
-                parsedOrphans.orphanIds,
-                "carbon_fallback_orphan",
-                parsedOrphans.authUser ?? targetAuthUser,
-              );
-            }
-            job.fallbackReason = "CARBON_TO_NEON_FALLBACK";
-            job.modelDowngraded = true;
-            return runFastGenerateOnce(targetAuthUser, "Neon");
+          } else {
+            throw firstSlotErr;
           }
-        };
+        }
 
-        let res = await executeWithCarbonGuard(resolvedAuthUser);
+        receivedReply = true;
+        const downgraded = (result: typeof res) => {
+          const rank = classifyReportedModelRank(result.reportedModel);
+          const expected = strictCarbon ? 3 : requestedNeon ? 2 : 0;
+          return Boolean(result.modelDowngraded) || (rank >= 0 && rank < expected);
+        };
 
         // Reactive downgrade shield: if Gemini silently downgraded an advanced model request,
         // mark the slot degraded immediately and retry once on a healthy eligible slot when unpinned.
-        if (res.modelDowngraded) {
-          const usedSlot = res.authUser ?? resolvedAuthUser ?? this.driver.config.authUser;
+        if (downgraded(res)) {
+          const usedSlot = res.authUser ?? job.authUser ?? this.driver.config.authUser;
           this.slotRouter.recordModelDowngrade(usedSlot, opts.model ?? res.requestedModel, res.reportedModel);
           if (
             usedSlot &&
+            !res.partial &&
             !opts.authUser &&
             !opts.sessionKey &&
             !opts.conversationId &&
@@ -2124,7 +1810,7 @@ export class JobManager {
               feature,
               excludeSlots: [usedSlot],
             });
-            if (altDecision.authUser && altDecision.authUser !== usedSlot) {
+            if (!altDecision.blockedReason && altDecision.authUser && altDecision.authUser !== usedSlot) {
               const downgradedCid = normalizeConversationId(res.remoteConversationId ?? res.conversationId ?? "");
               if (downgradedCid) {
                 await enqueueAndDrainOrphans([downgradedCid], "model_downgraded_reroute", usedSlot);
@@ -2132,9 +1818,11 @@ export class JobManager {
               if (res.orphanConversationIds && res.orphanConversationIds.length > 0) {
                 await enqueueAndDrainOrphans(res.orphanConversationIds, "fast_retry_orphan", usedSlot);
               }
+              job.remoteConversationId = undefined;
               job.authUser = altDecision.authUser;
+              job.accountIdentity = this.slotRouter.getAccountIdentity(altDecision.authUser);
               res = await runFastGenerateOnce(altDecision.authUser);
-              if (res.modelDowngraded) {
+              if (downgraded(res)) {
                 this.slotRouter.recordModelDowngrade(
                   res.authUser ?? altDecision.authUser,
                   opts.model ?? res.requestedModel,
@@ -2148,6 +1836,14 @@ export class JobManager {
         if (res.authUser !== undefined) {
           job.authUser = res.authUser;
         }
+        const usedIdentitySlot = res.authUser ?? job.authUser ?? this.driver.config.authUser;
+        if (res.accountIdentity) {
+          this.slotRouter.recordAccountIdentity(usedIdentitySlot, res.accountIdentity);
+          job.accountIdentity = res.accountIdentity;
+        } else {
+          job.accountIdentity = this.slotRouter.getAccountIdentity(usedIdentitySlot);
+        }
+
         const remoteCid =
           normalizeConversationId(res.remoteConversationId ?? res.conversationId ?? "") ?? undefined;
         if ((ctx.disposable || isNewSessionTurn1) && remoteCid) {
@@ -2193,6 +1889,14 @@ export class JobManager {
           await cleanupAbandonedTurn1("session_turn1_stopped");
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
+        job.requestedModel = opts.model ?? res.requestedModel ?? null;
+        job.modelDowngraded = downgraded(res);
+        job.session.currentModel = res.reportedModel;
+        if ((requestedNeon && job.modelDowngraded) ||
+            (strictCarbon && (job.modelDowngraded || !isCarbonModelName(res.reportedModel ?? undefined)))) {
+          const code = job.modelDowngraded ? "MODEL_MISMATCH" : "MODEL_UNVERIFIED";
+          throw new Error(code + ": requested " + opts.model + ", reported " + (res.reportedModel || "unknown"));
+        }
         const markdown = cleanFastMarkdown(res.text);
         const thoughts =
           opts.includeThoughts && res.thoughts ? stripGeminiCites(res.thoughts).trim() : undefined;
@@ -2207,8 +1911,6 @@ export class JobManager {
 
         // Zero-tab Deep Research pause checkpoint (researchPlanAction="pause")
         if (res.awaitingResearchPlan && remoteCid && res.responseId && res.choiceId) {
-          job.requestedModel = res.requestedModel ?? (opts.model ?? null);
-          job.modelDowngraded = Boolean(res.modelDowngraded);
           job.extracted = {
             markdown,
             plainText: markdown,
@@ -2217,7 +1919,7 @@ export class JobManager {
             sources: [],
             images: [],
           };
-          job.fastResearchPlanCursor = {
+          job.dr.fastPlanCursor = {
             conversationId: remoteCid,
             responseId: res.responseId,
             choiceId: res.choiceId,
@@ -2248,8 +1950,17 @@ export class JobManager {
           };
         }
 
+        const hasMedia403CircuitAbort =
+          extractedImages.length > 0 &&
+          extractedImages.every(
+            (img) =>
+              !img.base64 &&
+              typeof img.extractionError === "string" &&
+              /(?:MEDIA_CIRCUIT_OPEN_403|HTTP 40[13])/.test(img.extractionError),
+          );
         if (
           !res.partial &&
+          !hasMedia403CircuitAbort &&
           (opts.downloadImagesDir || opts.includeImagesInline || feature === "create_image") &&
           extractedImages.length === 0 &&
           opts.wait !== false
@@ -2259,8 +1970,6 @@ export class JobManager {
           this.jobs.delete(jobId);
           return { handled: false, fallbackReason: "FAST_NO_IMAGES_FALLBACK" };
         }
-        job.requestedModel = res.requestedModel ?? (opts.model ?? null);
-        job.modelDowngraded = Boolean(res.modelDowngraded);
         job.extracted = {
           markdown,
           plainText: markdown,
@@ -2300,9 +2009,30 @@ export class JobManager {
           });
           this.untrackJobWal(job);
         }
+        const hasActionCard = /googleusercontent\.com\/action_card_content\//i.test(markdown);
         const suspiciousShort =
-          !res.partial && ctx.preparedFiles.length > 0 && isLikelyAsyncKickoffPreamble(markdown);
-        if (suspiciousShort) {
+          !hasActionCard &&
+          !res.partial &&
+          ctx.preparedFiles.length > 0 &&
+          isLikelyAsyncKickoffPreamble(markdown);
+        if (hasActionCard) {
+          this.untrackJobWal(job);
+          const actionCardUrl = res.url || job.session.url || null;
+          const actionCardMessage =
+            "Gemini Web paused on an MCP Connector permission card (action_card_content). " +
+            (actionCardUrl
+              ? `Open ${actionCardUrl} and click "Always allow" (or configure Always allow at https://gemini.google.com/customize/connectors), then continue the session.`
+              : "Configure Always allow at https://gemini.google.com/customize/connectors, then continue the session.");
+          job.actionCardRequired = { url: actionCardUrl, message: actionCardMessage };
+          job.uiBanner = actionCardMessage;
+          job.session = {
+            ...job.session,
+            ...(remoteCid ? { conversationId: remoteCid } : {}),
+            ...(actionCardUrl ? { url: actionCardUrl } : {}),
+            actionRequired: actionCardMessage,
+          };
+          job.cleanup = { policy: "keep", remoteDeleted: false };
+        } else if (suspiciousShort) {
           this.untrackJobWal(job);
           job.suspiciousShortReply = true;
           job.uiBanner =
@@ -2343,6 +2073,25 @@ export class JobManager {
         }
         job.status = "completed";
         job.updatedAt = Date.now();
+        const ledgerRec = this.disposed
+          ? null
+          : await this.jobLedger
+              .upsert({
+                jobId,
+                acceptState: "COMPLETED",
+                status: "completed",
+                reportedModel: res.reportedModel,
+                modelDowngraded: job.modelDowngraded,
+                responseId: res.responseId ?? undefined,
+                authUser: job.authUser,
+                accountIdentity: job.accountIdentity,
+                conversationId: remoteCid ?? res.conversationId,
+                savedFile: job.savedFile,
+              })
+              .catch(() => null);
+        if (ledgerRec?.recoveryHandle && !job.cleanup.remoteDeleted) {
+          job.recoveryHandle = ledgerRec.recoveryHandle;
+        }
         return {
           handled: true,
           result: { ok: true, job: this.formatSnapshot(job), session: job.session },
@@ -2451,9 +2200,33 @@ export class JobManager {
             })
             .catch(() => {});
         }
-        if (opts.wait === false) {
+        const preSubmitFallback = !receivedReply && /^(FAST_UPLOAD_FALLBACK|FAST_PATH_SKIP):/.test(msg);
+        if (opts.wait === false || (strictCarbon && !preSubmitFallback) ||
+            (requestedNeon && job.modelDowngraded)) {
+          // Publish terminal failure only after the ledger write, even for very fast replies.
+          await this.jobLedger
+            .upsert({
+              jobId, acceptState: "FAILED", status: "failed", error: msg,
+              requestedModel: opts.model, reportedModel: job.session.currentModel,
+              modelDowngraded: job.modelDowngraded,
+              authUser: job.authUser, accountIdentity: job.accountIdentity,
+            })
+            .catch(() => {});
+          if (!watchdogFired && !job.stopController.signal.aborted) {
+            job.status = "failed";
+            job.error = msg;
+            job.session.status = "error";
+            job.updatedAt = Date.now();
+          }
+          return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
+        }
+        // Strict zero-tolerance account identity guard before any cross-channel DOM fallback
+        if (
+          job.accountIdentity &&
+          !this.slotRouter.verifySlotIdentity(job.authUser ?? effectiveAuthUser, job.accountIdentity)
+        ) {
           job.status = "failed";
-          job.error = msg;
+          job.error = `ACCOUNT_IDENTITY_MISMATCH: Slot "${job.authUser ?? effectiveAuthUser}" identity drifted from bound identity "${job.accountIdentity}"; refusing cross-account DOM fallback.`;
           job.updatedAt = Date.now();
           return { handled: true, result: { ok: false, job: this.formatSnapshot(job) } };
         }
@@ -2562,6 +2335,7 @@ export class JobManager {
       requestedModel: "Carbon + Neon (Cross-Review)",
       crossReview: crossState,
       crossChildJobIds: new Set<string>(),
+      dr: {},
       cleanup: { policy: "auto_delete", remoteDeleted: false },
       disposable: true,
       lastClientActivityAt: startedAt,
@@ -2617,8 +2391,20 @@ export class JobManager {
     this.activeFastJobIds.add(jobId);
 
     const configuredSlots = this.slotRouter.getConfiguredCandidates();
-    const carbonAuthUser = opts.authUser ?? (configuredSlots.length >= 2 ? configuredSlots[0] : undefined);
-    const neonAuthUser = opts.authUser ?? (configuredSlots.length >= 2 ? configuredSlots[1] : undefined);
+    const rawCarbonSlot = opts.authUser ?? (configuredSlots.length >= 2 ? configuredSlots[0] : undefined);
+    const carbonAuthUser = opts.authUser ? opts.authUser : this.pickIdleAlternativeCarbonSlot(rawCarbonSlot);
+    const neonAuthUser =
+      opts.authUser ??
+      (configuredSlots.length >= 2
+        ? configuredSlots.find((s) => s !== carbonAuthUser) ?? configuredSlots[1]
+        : undefined);
+    const execMode = resolveCrossReviewExecutionMode({
+      crossReview: opts.explicitCrossReview ? true : undefined,
+      feature: "default",
+      model: opts.model,
+      prompt: opts.prompt,
+      carbonSlotCongested: this.isCarbonSlotCongested(carbonAuthUser),
+    });
 
     const runSubAsk = async (
       label: string,
@@ -2627,6 +2413,7 @@ export class JobManager {
       includeFiles: boolean,
       subTimeoutMs: number,
       slotOverride?: string,
+      priority = 0,
     ): Promise<{ ok: boolean; markdown: string; sources: SourceLink[]; error?: string; remoteDeleted?: boolean }> => {
       if (job.stopController.signal.aborted) {
         return { ok: false, markdown: "", sources: [], error: `${label}: cancelled` };
@@ -2643,6 +2430,7 @@ export class JobManager {
           model: subModel,
           feature: "default",
           crossReview: false,
+          crossReviewPriority: priority,
           wait: false,
           ...(includeFiles && opts.files && opts.files.length > 0 ? { files: opts.files } : {}),
           ...(opts.gemId ? { gemId: opts.gemId } : {}),
@@ -2651,7 +2439,6 @@ export class JobManager {
           includeThoughts: false,
           includeSources: Boolean(opts.includeSources),
           maxResponseChars: 500_000,
-          disableCarbonFallback: subModel === "Carbon",
           skipAutoCache: true,
           timeoutMs: effectiveTimeout,
           onProgress: (p) => {
@@ -2789,23 +2576,41 @@ export class JobManager {
           });
 
           const r2Remaining = Math.max(25_000, deadline - Date.now());
-          [r2CarbonRes, r2NeonRes] = await Promise.all([
-            runSubAsk("r2-carbon", "Carbon", r2CarbonPrompt, false, Math.min(360_000, r2Remaining), carbonAuthUser).then((res) => {
-              crossState.r2.carbon = res.ok ? "completed" : "failed";
-              job.updatedAt = Date.now();
-              return res;
-            }),
-            runSubAsk("r2-neon", "Neon", r2NeonPrompt, false, Math.min(240_000, r2Remaining), neonAuthUser).then((res) => {
+          const shedR2Carbon = execMode === "single_arbiter" || this.isCarbonSlotCongested(carbonAuthUser) && !opts.explicitCrossReview;
+          if (shedR2Carbon) {
+            crossState.r2.carbon = "skipped";
+            r2NeonRes = await runSubAsk(
+              "r2-neon",
+              "Neon",
+              r2NeonPrompt,
+              false,
+              Math.min(240_000, r2Remaining),
+              neonAuthUser,
+              1,
+            ).then((res) => {
               crossState.r2.neon = res.ok ? "completed" : "failed";
               job.updatedAt = Date.now();
               return res;
-            }),
-          ]);
+            });
+          } else {
+            [r2CarbonRes, r2NeonRes] = await Promise.all([
+              runSubAsk("r2-carbon", "Carbon", r2CarbonPrompt, false, Math.min(360_000, r2Remaining), carbonAuthUser, 1).then((res) => {
+                crossState.r2.carbon = res.ok ? "completed" : "failed";
+                job.updatedAt = Date.now();
+                return res;
+              }),
+              runSubAsk("r2-neon", "Neon", r2NeonPrompt, false, Math.min(240_000, r2Remaining), neonAuthUser, 1).then((res) => {
+                crossState.r2.neon = res.ok ? "completed" : "failed";
+                job.updatedAt = Date.now();
+                return res;
+              }),
+            ]);
+          }
 
-          if (r2CarbonRes.error) errors.push(r2CarbonRes.error);
-          if (r2NeonRes.error) errors.push(r2NeonRes.error);
-          mergeSources(r2CarbonRes.sources);
-          mergeSources(r2NeonRes.sources);
+          if (r2CarbonRes?.error) errors.push(r2CarbonRes.error);
+          if (r2NeonRes?.error) errors.push(r2NeonRes.error);
+          if (r2CarbonRes) mergeSources(r2CarbonRes.sources);
+          if (r2NeonRes) mergeSources(r2NeonRes.sources);
         } else {
           crossState.r2.carbon = "skipped";
           crossState.r2.neon = "skipped";
@@ -2824,6 +2629,7 @@ export class JobManager {
           r2Carbon: r2CarbonRes?.markdown,
           r2Neon: r2NeonRes?.markdown,
           errors,
+          compactOnly: opts.compactCrossReview,
         });
 
         const childResults = [r1CarbonRes, r1NeonRes, r2CarbonRes, r2NeonRes].filter(Boolean);
@@ -3162,6 +2968,7 @@ export class JobManager {
       jobId,
       status: "running",
       transport: "dom",
+      requestedModel: opts.model,
       ...(fastFallbackReason ? { fallbackReason: fastFallbackReason } : {}),
       ...(tabSlot ? { tabSlot } : {}),
       cleanup: { policy: cleanupPolicy, remoteDeleted: false },
@@ -3180,7 +2987,7 @@ export class JobManager {
       startedAt: now,
       submittedAt: now,
       updatedAt: now,
-      cloudDeadline: deadline,
+      dr: { cloudDeadline: deadline },
       includeThoughts: Boolean(opts.includeThoughts),
       includeSources: Boolean(opts.includeSources),
       hasFiles,
@@ -3235,6 +3042,17 @@ export class JobManager {
     let submitPromptAttempted = false;
     try {
       const domAuthUser = job.authUser ?? opts.authUser;
+      const selectDomModel = async (model: string) => {
+        try {
+          return await this.driver.selectModel(model);
+        } catch (err) {
+          // A timeout or an unreadable menu says nothing about fast RPC availability.
+          if (/Model "[^"]+" is currently disabled\/unavailable in Gemini App\./.test(errorMessage(err))) {
+            this.slotRouter.recordModelUnavailable(domAuthUser, model);
+          }
+          throw err;
+        }
+      };
       return await this.runInJobSlot(tabSlot, async () => {
         await this.driver.ensureReady({
           navigateIfNeeded: true,
@@ -3303,13 +3121,7 @@ export class JobManager {
                 return { ok: false, session: fresh.gateSnapshot };
               }
             }
-            let switched;
-            try {
-              switched = await this.driver.selectModel(opts.model);
-            } catch (selectErr) {
-              this.slotRouter.recordModelUnavailable(domAuthUser, opts.model);
-              throw selectErr;
-            }
+            const switched = await selectDomModel(opts.model);
             if (switched.gateSnapshot) {
               releasePreSubmit();
               return { ok: false, session: switched.gateSnapshot };
@@ -3385,13 +3197,7 @@ export class JobManager {
         }
 
         if (opts.model && isolation !== "temporary") {
-          let res;
-          try {
-            res = await this.driver.selectModel(opts.model);
-          } catch (selectErr) {
-            this.slotRouter.recordModelUnavailable(domAuthUser, opts.model);
-            throw selectErr;
-          }
+          const res = await selectDomModel(opts.model);
           if (res.gateSnapshot) {
             releasePreSubmit();
             return { ok: false, session: res.gateSnapshot };
@@ -3490,13 +3296,166 @@ export class JobManager {
     }
   }
 
+  private async tryRehydrateFromLedger(jobIdOrHandle: string): Promise<InternalJobState | null> {
+    const entry = await this.jobLedger.get(jobIdOrHandle);
+    if (!entry) return null;
+    const existing = this.jobs.get(entry.jobId);
+    if (existing) return existing;
+
+    const now = Date.now();
+    const baseState: InternalJobState = {
+      jobId: entry.jobId,
+      recoveryHandle: entry.recoveryHandle,
+      requestedModel: entry.requestedModel,
+      modelDowngraded: entry.modelDowngraded,
+      status: "running",
+      transport: "fast_rpc",
+      dr: {},
+      cleanup: { policy: entry.disposable ? "auto_delete" : "keep", remoteDeleted: false },
+      disposable: entry.disposable,
+      remoteConversationId: entry.conversationId ?? undefined,
+      lastClientActivityAt: now,
+      feature: entry.feature,
+      isolation: entry.disposable ? "temporary" : "session",
+      temporaryActive: false,
+      authUser: entry.authUser,
+      accountIdentity: entry.accountIdentity,
+      prevUserCount: 0,
+      prevResponseCount: 0,
+      prevLastResponseHtmlLength: 0,
+      turnIndex: entry.turnIndex ?? 0,
+      startedAt: entry.startedAt,
+      submittedAt: entry.startedAt,
+      updatedAt: entry.updatedAt,
+      includeThoughts: false,
+      includeSources: false,
+      researchPlanAction: "auto_confirm",
+      saveToFile: entry.saveToFile,
+      overwriteSaveFile: Boolean(entry.overwriteSaveFile),
+      includeImagesInline: false,
+      maxResponseChars: entry.maxResponseChars ?? 4_000,
+      savedFile: entry.savedFile,
+      session: {
+        status: "ready",
+        url: this.driver.config.appUrl,
+        conversationId: entry.conversationId ?? null,
+        title: null,
+        currentModel: null,
+        temporaryActive: false,
+        connectionMode: this.driver.connectionMode,
+      },
+      stopController: new AbortController(),
+      stopPromise: null,
+      pollTail: Promise.resolve(),
+      submitted: true,
+      activeWaiters: 0,
+      consecutiveErrors: 0,
+      lastObservedHash: "",
+      lastObservedLength: 0,
+      stableSince: null,
+      startedStreaming: true,
+      lastBanner: null,
+      bannerSince: null,
+    };
+
+    baseState.session.currentModel = entry.reportedModel ?? null;
+    const strictCarbon = entry.feature === "default" && isCarbonModelName(entry.requestedModel);
+    if (entry.acceptState === "FAILED") {
+      baseState.status = "failed";
+      baseState.error = entry.error ?? "Generation failed";
+      this.jobs.set(entry.jobId, baseState);
+      return baseState;
+    }
+    if (entry.acceptState === "ACCEPT_UNKNOWN" || !entry.conversationId) {
+      baseState.status = "failed";
+      baseState.error =
+        entry.error ??
+        "ACCEPT_UNKNOWN: daemon restarted before upstream conversationId ACK; refusing blind replay.";
+      this.jobs.set(entry.jobId, baseState);
+      return baseState;
+    }
+
+    if (typeof this.driver.fastGetConversation === "function") {
+      try {
+        if (entry.accountIdentity && !this.slotRouter.verifySlotIdentity(entry.authUser, entry.accountIdentity)) {
+          baseState.status = "failed";
+          baseState.error = `ACCOUNT_IDENTITY_MISMATCH: Cannot recover cid "${entry.conversationId}" because slot "${entry.authUser}" identity drifted.`;
+          this.jobs.set(entry.jobId, baseState);
+          return baseState;
+        }
+        const conv = await this.driver.fastGetConversation({
+          conversationId: entry.conversationId,
+          lastNTurns: 3,
+          includeThoughts: false,
+          authUser: entry.authUser,
+        });
+        if (conv.inProgress) {
+          baseState.status = "running";
+          baseState.session = { ...baseState.session, status: "generating", url: conv.url, title: conv.title };
+          // Leave uncached while still inProgress so subsequent poll ticks fetch fresh cloud turns
+          return baseState;
+        }
+        const lastTurn = conv.turns[conv.turns.length - 1];
+        if (strictCarbon && (entry.acceptState !== "COMPLETED" || entry.modelDowngraded ||
+            !isCarbonModelName(entry.reportedModel ?? undefined) || !entry.responseId || lastTurn?.rid !== entry.responseId)) {
+          baseState.status = "failed";
+          baseState.error = "MODEL_UNVERIFIED: Cannot bind this recovered reply to a verified Carbon response.";
+          this.jobs.set(entry.jobId, baseState);
+          return baseState;
+        }
+        const md = (lastTurn?.assistantMarkdown || lastTurn?.assistantPlainText || "").trim();
+        if (md) {
+          baseState.extracted = {
+            markdown: md,
+            plainText: md,
+            codeBlocks: extractCodeBlocksFromMarkdown(md),
+            sources: lastTurn?.sources ?? [],
+            ...(lastTurn?.canvas ? { canvas: lastTurn.canvas } : {}),
+            images: [],
+          };
+          baseState.status = "completed";
+          baseState.updatedAt = Date.now();
+          await this.materializeArtifactsOnce(baseState);
+          if (entry.disposable && entry.conversationId) {
+            await this.finalizeJobCleanup(baseState);
+          }
+          await this.jobLedger.upsert({
+            jobId: entry.jobId,
+            acceptState: "COMPLETED",
+            status: "completed",
+            savedFile: baseState.savedFile,
+          });
+          this.jobs.set(entry.jobId, baseState);
+          return baseState;
+        }
+      } catch (err) {
+        baseState.status = "failed";
+        baseState.error = `RECOVERY_FAILED: ${errorMessage(err)}`;
+        this.jobs.set(entry.jobId, baseState);
+        return baseState;
+      }
+    }
+    return null;
+  }
+
+  private resolveInMemoryJobId(requestedJobId: string): string {
+    if (!this.jobs.has(requestedJobId) && requestedJobId.startsWith("hdl_")) {
+      const claims = decodeStatelessTaskHandle(requestedJobId, this.jobLedger.getSecret());
+      if (claims?.j && this.jobs.has(claims.j)) {
+        return claims.j;
+      }
+    }
+    return requestedJobId;
+  }
+
   private getPollJob(requestedJobId?: string): InternalJobState {
-    const jobId = requestedJobId ?? this.getActiveJobId() ?? this.getActiveFastJobIds()[0];
-    if (!jobId) {
+    const rawJobId = requestedJobId ?? this.getActiveJobId() ?? this.getActiveFastJobIds()[0];
+    if (!rawJobId) {
       throw new Error("No active jobId found. Specify jobId explicitly or start a new gemini_ask.");
     }
+    const jobId = this.resolveInMemoryJobId(rawJobId);
     const job = this.jobs.get(jobId);
-    if (!job) throw new Error(`Unknown jobId "${jobId}".`);
+    if (!job) throw new Error(`Unknown jobId "${rawJobId}".`);
     return job;
   }
 
@@ -3511,7 +3470,32 @@ export class JobManager {
       signal?: AbortSignal;
     } = {},
   ): Promise<JobSnapshot> {
-    const job = this.getPollJob(requestedJobId);
+    let job: InternalJobState;
+    try {
+      job = this.getPollJob(requestedJobId);
+    } catch (err) {
+      if (requestedJobId) {
+        const recovered = await this.tryRehydrateFromLedger(requestedJobId);
+        if (recovered) {
+          if (recovered.status === "running" && (opts.waitMs ?? 0) > 0) {
+            const deadline = Date.now() + (opts.waitMs ?? 0);
+            let cur = recovered;
+            while (cur.status === "running" && Date.now() < deadline && !opts.signal?.aborted) {
+              const stepMs = Math.min(2_000, Math.max(50, deadline - Date.now()));
+              if (opts.signal) {
+                await sleepForPoll(stepMs, opts.signal);
+              } else {
+                await delay(stepMs);
+              }
+              cur = (await this.tryRehydrateFromLedger(requestedJobId)) ?? cur;
+            }
+            return this.formatSnapshot(cur, opts.maxResponseChars);
+          }
+          return this.formatSnapshot(recovered, opts.maxResponseChars);
+        }
+      }
+      throw err;
+    }
     if (!opts.internal) {
       job.lastClientActivityAt = Date.now();
     }
@@ -3525,11 +3509,11 @@ export class JobManager {
       if (
         action === "confirm_research_plan" &&
         job.status === "awaiting_research_plan" &&
-        job.fastResearchPlanCursor &&
+        job.dr.fastPlanCursor &&
         typeof this.driver.fastGenerate === "function"
       ) {
-        const cursor = job.fastResearchPlanCursor;
-        job.fastResearchPlanCursor = undefined;
+        const cursor = job.dr.fastPlanCursor;
+        job.dr.fastPlanCursor = undefined;
         job.status = "running";
         job.updatedAt = Date.now();
         job.session = {
@@ -3671,7 +3655,7 @@ export class JobManager {
               return this.formatSnapshot(job, opts.maxResponseChars);
             }
             if (!res.confirmed && job.feature === "deep_research" && job.status === "awaiting_research_plan") {
-              const confirmMsg = job.drConfirmQuery || "Start research";
+              const confirmMsg = job.dr.confirmQuery || "Start research";
               const submitRes = await this.driver.submitPrompt(confirmMsg).catch(() => null);
               if (submitRes?.gateSnapshot) {
                 job.session = submitRes.gateSnapshot;
@@ -3687,8 +3671,8 @@ export class JobManager {
             if (res.confirmed) {
               job.status = "running";
               job.stableSince = null;
-              job.drPlanConfirmed = true;
-              job.drConfirmedAt = Date.now();
+              job.dr.planConfirmed = true;
+              job.dr.confirmedAt = Date.now();
               job.updatedAt = Date.now();
               if (waitMs === 0) {
                 this.startBackgroundAutoDriver(job);
@@ -3719,7 +3703,7 @@ export class JobManager {
             );
           });
           if (result) return result;
-          if (job.drCloudDetached) {
+          if (job.dr.cloudDetached) {
             return this.formatSnapshot(job, opts.maxResponseChars);
           }
 
@@ -3738,7 +3722,7 @@ export class JobManager {
       }
     });
 
-    if (job.drCloudDetached && !isPollReady(job.status)) {
+    if (job.dr.cloudDetached && !isPollReady(job.status)) {
       const remainingWait = Math.max(0, deadline - Date.now());
       if (remainingWait > 0 && job.fastPromise) {
         await waitForFastPoll(job.fastPromise, remainingWait, opts.signal);
@@ -3751,8 +3735,8 @@ export class JobManager {
   private async tryDetachDeepResearchToCloud(job: InternalJobState): Promise<boolean> {
     if (
       job.feature !== "deep_research" ||
-      !job.drPlanConfirmed ||
-      job.drCloudDetached ||
+      !job.dr.planConfirmed ||
+      job.dr.cloudDetached ||
       job.stopPromise ||
       job.stopController.signal.aborted
     ) {
@@ -3765,13 +3749,13 @@ export class JobManager {
       return false;
     }
     const now = Date.now();
-    if (job.drConfirmedAt && now - job.drConfirmedAt < 1_500) {
+    if (job.dr.confirmedAt && now - job.dr.confirmedAt < 1_500) {
       return false;
     }
-    if (job.drLastDetachCheckAt && now - job.drLastDetachCheckAt < 2_000) {
+    if (job.dr.lastDetachCheckAt && now - job.dr.lastDetachCheckAt < 2_000) {
       return false;
     }
-    job.drLastDetachCheckAt = now;
+    job.dr.lastDetachCheckAt = now;
 
     const cid = job.remoteConversationId || job.session.conversationId;
     if (!cid) return false;
@@ -3799,7 +3783,7 @@ export class JobManager {
     }
 
     // Confirmed running on Google's cloud! Close Chrome tab immediately & hand off to zero-tab fast_rpc poller.
-    job.drCloudDetached = true;
+    job.dr.cloudDetached = true;
     job.transport = "fast_rpc";
     job.remoteConversationId = cid;
     job.session = {
@@ -3835,7 +3819,7 @@ export class JobManager {
     const placeholderRe =
       /great,\s*i'm on it|ok,\s*starting now|putting your report together|feel free to leave|you can leave this chat|take up to (?:an hour|60 minutes)|as soon as it's ready|starting research|i'll let you know when the research is finished|开始研究|正在研究/i;
     const hardDeadline = Math.max(
-      job.cloudDeadline ?? Date.now() + 2_700_000,
+      job.dr.cloudDeadline ?? Date.now() + 2_700_000,
       Date.now() + 2_700_000,
     );
     let lastReportLen = 0;
@@ -4050,8 +4034,8 @@ export class JobManager {
           job.status = "running";
           job.stableSince = null;
           job.startedStreaming = true;
-          job.drPlanConfirmed = true;
-          job.drConfirmedAt = Date.now();
+          job.dr.planConfirmed = true;
+          job.dr.confirmedAt = Date.now();
           if (now < deadline) return;
           return this.formatSnapshot(job, maxResponseChars);
         }
@@ -4067,18 +4051,18 @@ export class JobManager {
     // then immediately detach to zero-tab cloud polling!
     if (
       job.feature === "deep_research" &&
-      !job.drPlanConfirmed &&
-      !job.drCloudDetached &&
+      !job.dr.planConfirmed &&
+      !job.dr.cloudDetached &&
       !probe.stopVisible &&
       !probe.busyVisible &&
       now - job.submittedAt >= 6_000 &&
-      (!job.drLastPlanCheckAt || now - job.drLastPlanCheckAt >= 3_000) &&
+      (!job.dr.lastPlanCheckAt || now - job.dr.lastPlanCheckAt >= 3_000) &&
       typeof this.driver.fastGetConversation === "function" &&
       this.driver.config?.appUrl?.startsWith("https://gemini.google.com")
     ) {
       const cid = job.remoteConversationId || job.session.conversationId;
       if (cid) {
-        job.drLastPlanCheckAt = now;
+        job.dr.lastPlanCheckAt = now;
         const conv = await this.driver
           .fastGetConversation({
             conversationId: cid,
@@ -4089,8 +4073,8 @@ export class JobManager {
           .catch(() => null);
         if (conv && !job.stopPromise && !job.stopController.signal.aborted) {
           if (conv.turns.length >= 2) {
-            job.drPlanConfirmed = true;
-            job.drConfirmedAt = now - 2_000;
+            job.dr.planConfirmed = true;
+            job.dr.confirmedAt = now - 2_000;
           } else if (conv.turns.length === 1) {
             const t0 = conv.turns[0];
             const t0Text = (t0.assistantMarkdown || "").trim();
@@ -4101,7 +4085,7 @@ export class JobManager {
                 /research plan|plan to tackle|if you need to update it|make changes|研究计划/i.test(t0Text));
             if (hasServerPlan) {
               const confirmQuery = t0.researchPlan?.confirmQuery || "Start research";
-              job.drConfirmQuery = confirmQuery;
+              job.dr.confirmQuery = confirmQuery;
               const planLines: string[] = [];
               if (t0.researchPlan?.title) planLines.push(`## ${t0.researchPlan.title}`);
               if (t0.researchPlan?.steps?.length) {
@@ -4132,11 +4116,11 @@ export class JobManager {
                   job.status = "running";
                   job.stableSince = null;
                   job.startedStreaming = true;
-                  job.drPlanConfirmed = true;
-                  job.drConfirmedAt = Date.now();
+                  job.dr.planConfirmed = true;
+                  job.dr.confirmedAt = Date.now();
                   // Give Turn 2 ~1.5s to land on Google's backend and immediately try cloud detach!
                   await sleepForPoll(1_500, job.stopController.signal);
-                  job.drLastDetachCheckAt = 0;
+                  job.dr.lastDetachCheckAt = 0;
                   const detachedNow = await this.tryDetachDeepResearchToCloud(job);
                   if (detachedNow) return undefined;
                   if (now < deadline) return;
@@ -4153,7 +4137,7 @@ export class JobManager {
 
     // Once Deep Research Turn 2 ("Start research") is confirmed, verify on Google's cloud via hNvQHb
     // and immediately detach: close the Chrome tab, free the DOM slot, and continue zero-tab polling!
-    if (job.feature === "deep_research" && job.drPlanConfirmed && !job.drCloudDetached) {
+    if (job.feature === "deep_research" && job.dr.planConfirmed && !job.dr.cloudDetached) {
       const detached = await this.tryDetachDeepResearchToCloud(job);
       if (detached) {
         return undefined;
@@ -4220,6 +4204,16 @@ export class JobManager {
 
           if (nodeQuietMs >= quiescenceMs && domQuietOk) {
             if (job.stopPromise) return job.stopPromise;
+            if (job.feature === "default" && isCarbonModelName(job.requestedModel ?? undefined) &&
+                !isCarbonModelName(session.currentModel ?? undefined)) {
+              job.status = "failed";
+              job.modelDowngraded = classifyReportedModelRank(session.currentModel) >= 0;
+              const code = job.modelDowngraded ? "MODEL_MISMATCH" : "MODEL_UNVERIFIED";
+              job.error = code + ": requested " + job.requestedModel + ", page reports " + (session.currentModel || "unknown");
+              job.extracted = undefined;
+              await this.finishDomJob(job);
+              return this.formatSnapshot(job, maxResponseChars);
+            }
             const wantImages = Boolean(
               job.downloadImagesDir ||
                 job.includeImagesInline ||
@@ -4240,15 +4234,15 @@ export class JobManager {
             // ("Great, I'm on it... You can leave this chat in the meantime.") — immediately detach!
             if (
               job.feature === "deep_research" &&
-              job.drPlanConfirmed &&
-              !job.drCloudDetached &&
+              job.dr.planConfirmed &&
+              !job.dr.cloudDetached &&
               job.extracted.markdown.length < 400 &&
               /great,\s*i'm on it|ok,\s*starting now|putting your report together|feel free to leave|you can leave this chat|take up to (?:an hour|60 minutes)|as soon as it's ready|starting research|i'll let you know when the research is finished|开始研究|正在研究/i.test(
                 job.extracted.markdown,
               )
             ) {
-              job.drLastDetachCheckAt = 0;
-              job.drConfirmedAt = Math.min(job.drConfirmedAt ?? now, now - 2_000);
+              job.dr.lastDetachCheckAt = 0;
+              job.dr.confirmedAt = Math.min(job.dr.confirmedAt ?? now, now - 2_000);
               const detached = await this.tryDetachDeepResearchToCloud(job);
               if (detached) {
                 return undefined;
@@ -4281,7 +4275,7 @@ export class JobManager {
     await this.syncSessionStore(job);
     const phase1StallMs = job.feature === "deep_research" || job.hasFiles ? 90_000 : 45_000;
     const stalledPhase1 = waitMs > 0 && !job.startedStreaming && now >= job.submittedAt + phase1StallMs;
-    const cloudTimedOut = Boolean(job.cloudDeadline && now >= job.cloudDeadline);
+    const cloudTimedOut = Boolean(job.dr.cloudDeadline && now >= job.dr.cloudDeadline);
     if (now >= deadline || stalledPhase1 || cloudTimedOut) {
       if (job.stopPromise || job.stopController.signal.aborted) {
         return job.stopPromise ?? this.formatSnapshot(job, maxResponseChars);
@@ -4318,21 +4312,35 @@ export class JobManager {
     jobIds: readonly string[] | undefined,
     opts: { waitMs?: number; maxResponseChars?: number; signal?: AbortSignal } = {},
   ): Promise<JobSnapshot[]> {
-    const jobs = jobIds === undefined
-      ? [this.getPollJob()]
-      : Array.from(new Set(jobIds.map((id) => id.trim()).filter(Boolean)), (id) => this.getPollJob(id));
+    const resolvedEntries: Array<{ requestedId: string; job: InternalJobState }> = [];
+    if (jobIds === undefined) {
+      const active = this.getPollJob();
+      resolvedEntries.push({ requestedId: active.jobId, job: active });
+    } else {
+      const uniqueIds = Array.from(new Set(jobIds.map((id) => id.trim()).filter(Boolean)));
+      for (const id of uniqueIds) {
+        try {
+          resolvedEntries.push({ requestedId: id, job: this.getPollJob(id) });
+        } catch (err) {
+          const rec = await this.tryRehydrateFromLedger(id);
+          if (!rec) throw err;
+          resolvedEntries.push({ requestedId: id, job: rec });
+        }
+      }
+    }
+    const jobs = resolvedEntries.map((e) => e.job);
     const waitMs = Math.max(0, opts.waitMs ?? 0);
     const now = Date.now();
     for (const job of jobs) job.lastClientActivityAt = now;
     const hasAlreadyReady = jobs.some((job) => isPollReady(job.status) && job.status !== "gated");
-    if (waitMs > 0 && jobs.length > 0 && !opts.signal?.aborted && !hasAlreadyReady) {
+    if (waitMs > 0 && resolvedEntries.length > 0 && !opts.signal?.aborted && !hasAlreadyReady) {
       const wait = new AbortController();
       const cancelWait = () => wait.abort();
       opts.signal?.addEventListener("abort", cancelWait, { once: true });
       const deadline = sleepForPoll(waitMs, wait.signal);
       try {
-        const polls = jobs.map((job) =>
-          this.pollJob(job.jobId, { ...opts, signal: wait.signal })
+        const polls = resolvedEntries.map(({ requestedId, job }) =>
+          this.pollJob(this.jobs.has(job.jobId) ? job.jobId : requestedId, { ...opts, signal: wait.signal })
             .then((snapshot) => (isPollReady(snapshot.status) ? undefined : deadline)),
         );
         for (const p of polls) void p.catch(() => {});
@@ -4343,10 +4351,11 @@ export class JobManager {
       }
     }
     const snapshots: JobSnapshot[] = [];
-    for (const job of jobs) {
-      if (job.transport !== "fast_rpc" && !isTerminalJobStatus(job.status) && !opts.signal?.aborted) {
+    for (const { requestedId, job } of resolvedEntries) {
+      const latest = this.jobs.get(job.jobId) ?? job;
+      if (latest.transport !== "fast_rpc" && !isTerminalJobStatus(latest.status) && !opts.signal?.aborted) {
         snapshots.push(
-          await this.pollJob(job.jobId, {
+          await this.pollJob(this.jobs.has(latest.jobId) ? latest.jobId : requestedId, {
             action: "poll",
             waitMs: 0,
             maxResponseChars: opts.maxResponseChars,
@@ -4354,7 +4363,7 @@ export class JobManager {
           }),
         );
       } else {
-        snapshots.push(this.formatSnapshot(job, opts.maxResponseChars));
+        snapshots.push(this.formatSnapshot(latest, opts.maxResponseChars));
       }
     }
     return snapshots;
@@ -4368,24 +4377,33 @@ export class JobManager {
     if (uniqueIds.length === 0) {
       throw new Error("At least one valid jobId is required.");
     }
-    const jobs = uniqueIds.map((id) => this.getPollJob(id));
-    const timeoutMs = Math.max(1_000, Math.min(900_000, Math.floor(opts.timeoutMs ?? 480_000)));
+    const resolvedEntries: Array<{ requestedId: string; job: InternalJobState }> = [];
+    for (const id of uniqueIds) {
+      try {
+        resolvedEntries.push({ requestedId: id, job: this.getPollJob(id) });
+      } catch (err) {
+        const rec = await this.tryRehydrateFromLedger(id);
+        if (!rec) throw err;
+        resolvedEntries.push({ requestedId: id, job: rec });
+      }
+    }
+    const timeoutMs = Math.max(1_000, Math.min(7_200_000, Math.floor(opts.timeoutMs ?? 480_000)));
     const now = Date.now();
-    for (const job of jobs) job.lastClientActivityAt = now;
+    for (const { job } of resolvedEntries) job.lastClientActivityAt = now;
 
-    const needsWait = jobs.some((job) => !isPollReady(job.status));
+    const needsWait = resolvedEntries.some(({ job }) => !isPollReady(job.status));
     if (needsWait && !opts.signal?.aborted) {
       const waitCtrl = new AbortController();
       const onParentAbort = () => waitCtrl.abort();
       opts.signal?.addEventListener("abort", onParentAbort, { once: true });
       const timer = sleepForPoll(timeoutMs, waitCtrl.signal);
       try {
-        const waiters = jobs.map((job) => {
+        const waiters = resolvedEntries.map(({ requestedId, job }) => {
           if (isPollReady(job.status)) return Promise.resolve();
           if (job.transport === "fast_rpc" && job.fastPromise) {
             return job.fastPromise.catch(() => {});
           }
-          return this.pollJob(job.jobId, {
+          return this.pollJob(this.jobs.has(job.jobId) ? job.jobId : requestedId, {
             action: "poll",
             waitMs: timeoutMs,
             maxResponseChars: opts.maxResponseChars,
@@ -4402,7 +4420,9 @@ export class JobManager {
       }
     }
 
-    const snapshots = jobs.map((job) => this.formatSnapshot(job, opts.maxResponseChars));
+    const snapshots = resolvedEntries.map(({ job }) =>
+      this.formatSnapshot(this.jobs.get(job.jobId) ?? job, opts.maxResponseChars),
+    );
     const allSettled = snapshots.every((snap) => isPollReady(snap.status));
     return { allSettled, jobs: snapshots };
   }
@@ -4439,8 +4459,19 @@ export class JobManager {
       };
     }
 
-    const job = this.jobs.get(jobId);
+    const resolvedStopId = this.resolveInMemoryJobId(jobId);
+    let job = this.jobs.get(resolvedStopId);
     if (!job) {
+      const recovered = await this.tryRehydrateFromLedger(jobId);
+      if (recovered) {
+        recovered.status = "stopped";
+        recovered.updatedAt = Date.now();
+        if (recovered.disposable && recovered.remoteConversationId) {
+          await this.finalizeJobCleanup(recovered);
+        }
+        await this.jobLedger.upsert({ jobId: recovered.jobId, acceptState: "STOPPED", status: "stopped" });
+        return this.formatSnapshot(recovered);
+      }
       throw new Error(`Unknown jobId "${jobId}".`);
     }
 

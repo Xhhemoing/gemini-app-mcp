@@ -2,10 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import type { AppConfig, BrowserChannel, DriverKind } from "./types.js";
+import type { AppConfig } from "./types.js";
+import { parseBool, parseDriver, parseBrowserChannel, parsePort, parseQuiescenceMs, parseAuthUser, parseAuthUserPool } from "./config-parsers.js";
 
 const DEFAULT_APP_URL = "https://gemini.google.com/app";
-const DEFAULT_QUIESCENCE_MS = 1_200;
 const DEFAULT_EXTENSION_PORT = 17_321;
 
 export function getAppDataDir(
@@ -30,98 +30,11 @@ export function getDefaultUserDataDir(
   return path.join(getAppDataDir(env, platform), "user-data");
 }
 
-function parseBool(value: string | boolean | undefined, defaultValue: boolean): boolean {
-  if (typeof value === "boolean") return value;
-  if (value === undefined || value === "") return defaultValue;
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "true" || normalized === "1" || normalized === "yes") return true;
-  if (normalized === "false" || normalized === "0" || normalized === "no") return false;
-  throw new Error(`Invalid boolean value: "${value}"`);
-}
-
-function parseDriver(value: string): DriverKind {
-  const raw = value.trim().toLowerCase();
-  if (raw === "playwright" || raw === "extension") {
-    return raw;
-  }
-  throw new Error(`Invalid driver "${value}". Expected "playwright" or "extension".`);
-}
-
-function parseBrowserChannel(value: string | undefined): BrowserChannel {
-  const raw = (value ?? "chrome").trim().toLowerCase();
-  if (raw === "chrome" || raw === "msedge" || raw === "chromium") {
-    return raw;
-  }
-  throw new Error(
-    `Invalid browser channel "${value}". Expected one of: chrome, msedge, chromium.`,
-  );
-}
-
-function parsePort(value: string | undefined, defaultPort: number): number {
-  if (!value) return defaultPort;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isInteger(parsed) || parsed < 1024 || parsed > 65535) {
-    throw new Error(`Invalid GEMINI_EXTENSION_PORT "${value}". Expected integer 1024..65535.`);
-  }
-  return parsed;
-}
-
-function parseQuiescenceMs(value: string | undefined): number {
-  if (!value) return DEFAULT_QUIESCENCE_MS;
-  const parsed = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || parsed < 100 || parsed > 15_000) {
-    throw new Error(`Invalid GEMINI_QUIESCENCE_MS "${value}". Expected integer 100..15000.`);
-  }
-  return parsed;
-}
-
-function parseAuthUser(value: string | undefined): string | undefined {
-  const clean = value?.trim();
-  if (!clean) return undefined;
-  if (!/^\d+$/.test(clean)) {
-    throw new Error(`Invalid GEMINI_AUTH_USER "${value}". Expected a non-negative integer like "0" or "1".`);
-  }
-  return clean;
-}
-
-function parseAuthUserPool(value: string | string[] | undefined): string[] | undefined {
-  if (Array.isArray(value)) {
-    const unique: string[] = [];
-    for (const item of value) {
-      const part = String(item ?? "").trim();
-      if (!part) continue;
-      if (!/^\d+$/.test(part)) {
-        throw new Error(
-          `Invalid GEMINI_AUTH_USER_POOL "${value.join(",")}". Expected comma-separated non-negative integers like "0,1".`,
-        );
-      }
-      if (!unique.includes(part)) unique.push(part);
-    }
-    return unique.length > 0 ? unique : undefined;
-  }
-  const clean = value?.trim();
-  if (!clean) return undefined;
-  const parts = clean
-    .split(/[,\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (parts.length === 0) return undefined;
-  const unique: string[] = [];
-  for (const part of parts) {
-    if (!/^\d+$/.test(part)) {
-      throw new Error(
-        `Invalid GEMINI_AUTH_USER_POOL "${value}". Expected comma-separated non-negative integers like "0,1".`,
-      );
-    }
-    if (!unique.includes(part)) unique.push(part);
-  }
-  return unique.length > 0 ? unique : undefined;
-}
-
 function readBridgeDefaults(bridgeConfigPath: string): {
   port?: number;
   authUser?: string;
   authUserPool?: string[];
+  primarySlot?: string;
 } {
   let stored;
   try {
@@ -134,7 +47,8 @@ function readBridgeDefaults(bridgeConfigPath: string): {
     defaults.port = stored.port;
   }
   try {
-    defaults.authUser = parseAuthUser(stored?.authUser);
+    const rawSlot = typeof stored?.authUser === "number" ? String(stored.authUser) : stored?.authUser;
+    defaults.authUser = parseAuthUser(rawSlot);
   } catch {
     // Ignore an invalid stored slot.
   }
@@ -142,6 +56,12 @@ function readBridgeDefaults(bridgeConfigPath: string): {
     defaults.authUserPool = parseAuthUserPool(stored?.authUserPool);
   } catch {
     // Ignore an invalid stored pool.
+  }
+  try {
+    const rawPrimary = typeof stored?.primarySlot === "number" ? String(stored.primarySlot) : stored?.primarySlot;
+    defaults.primarySlot = parseAuthUser(rawPrimary);
+  } catch {
+    // Ignore an invalid stored primarySlot.
   }
   return defaults;
 }
@@ -200,6 +120,7 @@ export function canonicalizePath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   const tailSegments: string[] = [];
   let cursor = resolved;
+  let symlinkHops = 0;
 
   while (true) {
     try {
@@ -208,6 +129,20 @@ export function canonicalizePath(targetPath: string): string {
         : fs.realpathSync(cursor);
       return tailSegments.length > 0 ? path.join(real, ...tailSegments.reverse()) : real;
     } catch {
+      // Follow dangling symlinks so a symlink pointing to a not-yet-created
+      // path inside a forbidden profile directory cannot bypass validation.
+      if (symlinkHops < 32) {
+        try {
+          if (fs.lstatSync(cursor).isSymbolicLink()) {
+            const target = fs.readlinkSync(cursor);
+            cursor = path.resolve(path.dirname(cursor), target);
+            symlinkHops += 1;
+            continue;
+          }
+        } catch {
+          // Not a symlink or inaccessible; walk up to parent.
+        }
+      }
       const parent = path.dirname(cursor);
       if (parent === cursor) {
         return resolved;
@@ -247,14 +182,20 @@ export function validateUserDataDir(
   } else if (platform === "darwin") {
     forbiddenRoots.push(
       pathLib.join(os.homedir(), "Library", "Application Support", "Google", "Chrome"),
+      pathLib.join(os.homedir(), "Library", "Application Support", "Chromium"),
       pathLib.join(os.homedir(), "Library", "Application Support", "Microsoft Edge"),
     );
   } else {
-    forbiddenRoots.push(
-      pathLib.join(os.homedir(), ".config", "google-chrome"),
-      pathLib.join(os.homedir(), ".config", "chromium"),
-      pathLib.join(os.homedir(), ".config", "microsoft-edge"),
-    );
+    const configBases = new Set<string>([pathLib.join(os.homedir(), ".config")]);
+    if (env.XDG_CONFIG_HOME?.trim()) configBases.add(env.XDG_CONFIG_HOME.trim());
+    if (env.CHROME_CONFIG_HOME?.trim()) configBases.add(env.CHROME_CONFIG_HOME.trim());
+    for (const base of configBases) {
+      forbiddenRoots.push(
+        pathLib.join(base, "google-chrome"),
+        pathLib.join(base, "chromium"),
+        pathLib.join(base, "microsoft-edge"),
+      );
+    }
   }
 
   for (const root of forbiddenRoots) {
@@ -283,6 +224,7 @@ export function loadConfig(
       "app-url": { type: "string" },
       "auth-user": { type: "string" },
       "auth-user-pool": { type: "string" },
+      "primary-slot": { type: "string" },
       "user-data-dir": { type: "string" },
       "cdp-url": { type: "string" },
       "browser-channel": { type: "string" },
@@ -315,6 +257,12 @@ export function loadConfig(
       : env.GEMINI_AUTH_USER_POOL,
   );
 
+  const primarySlotArg = parseAuthUser(
+    typeof values["primary-slot"] === "string" && values["primary-slot"].length > 0
+      ? values["primary-slot"]
+      : env.GEMINI_PRIMARY_SLOT,
+  );
+
   const rawAppUrlExplicit =
     typeof values["app-url"] === "string" && values["app-url"].length > 0
       ? values["app-url"]
@@ -325,9 +273,9 @@ export function loadConfig(
       ? values["cdp-url"]
       : env.GEMINI_CDP_URL?.trim() || undefined;
   const driver = parseDriver(
-    typeof values.driver === "string" && values.driver.length > 0
+    typeof values.driver === "string" && values.driver.trim().length > 0
       ? values.driver
-      : env.GEMINI_DRIVER ?? (rawCdpUrl ? "playwright" : "extension"),
+      : env.GEMINI_DRIVER?.trim() || (rawCdpUrl ? "playwright" : "extension"),
   );
 
   const appDataDir = getAppDataDir(env, platform);
@@ -361,7 +309,20 @@ export function loadConfig(
       ? values["extension-id"].trim()
       : env.GEMINI_EXTENSION_ID?.trim() || undefined;
 
-  const extensionAllowedTestOrigin = env.GEMINI_EXTENSION_TEST_ORIGIN?.trim() || undefined;
+  const rawTestOrigin = env.GEMINI_EXTENSION_TEST_ORIGIN?.trim() || undefined;
+  let extensionAllowedTestOrigin: string | undefined;
+  if (rawTestOrigin) {
+    let parsedOrigin: URL;
+    try {
+      parsedOrigin = new URL(rawTestOrigin);
+    } catch {
+      throw new Error(`Invalid GEMINI_EXTENSION_TEST_ORIGIN "${rawTestOrigin}". Expected http(s) origin.`);
+    }
+    if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+      throw new Error(`Invalid GEMINI_EXTENSION_TEST_ORIGIN "${rawTestOrigin}". Expected http(s) origin.`);
+    }
+    extensionAllowedTestOrigin = parsedOrigin.origin;
+  }
 
   const bridgeConfigPath = env.GEMINI_BRIDGE_CONFIG_PATH?.trim()
     ? path.resolve(env.GEMINI_BRIDGE_CONFIG_PATH.trim())
@@ -375,9 +336,12 @@ export function loadConfig(
     bridgeDefaults.port ?? DEFAULT_EXTENSION_PORT,
   );
   const resolvedAuthUserPool = authUserPool ?? bridgeDefaults.authUserPool;
+  const resolvedPrimarySlot = primarySlotArg ?? bridgeDefaults.primarySlot;
+  const hasExplicitSlotOverride = Boolean(authUserPool || primarySlotArg);
   const resolvedAuthUser =
     authUser ??
-    bridgeDefaults.authUser ??
+    primarySlotArg ??
+    (!hasExplicitSlotOverride ? (bridgeDefaults.primarySlot ?? bridgeDefaults.authUser) : undefined) ??
     (resolvedAuthUserPool && resolvedAuthUserPool.length === 1 ? resolvedAuthUserPool[0] : undefined);
   const defaultUrlWithAuth = resolvedAuthUser
     ? `https://gemini.google.com/u/${resolvedAuthUser}/app`
@@ -418,6 +382,7 @@ export function loadConfig(
     appUrl,
     authUser: resolvedAuthUser,
     ...(resolvedAuthUserPool ? { authUserPool: resolvedAuthUserPool } : {}),
+    ...(resolvedPrimarySlot ? { primarySlot: resolvedPrimarySlot } : {}),
     userDataDir,
     cdpUrl,
     browserChannel,

@@ -2,37 +2,22 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { isConfiguredOrigin } from "../core/primitives.js";
 import { validateSafeOutputPath } from "../core/artifacts.js";
 import type { JobManager } from "../core/job-manager.js";
 import type { GeminiDriver } from "../drivers/types.js";
 import type { UsageSnapshot } from "../types.js";
-import { errorToolResult, okToolResult } from "./helpers.js";
+import { errorToolResult, isGatedStatus, okToolResult } from "./helpers.js";
 
 const STATUS_INPUT = {
-  ensureOpen: z
-    .boolean()
-    .default(false)
-    .describe("Open Gemini tab if disconnected (default false for zero-tab health checks)."),
-  bringToFront: z
-    .boolean()
-    .default(false)
-    .describe("Keep false during normal work (true steals focus)."),
-  includeUsage: z
-    .boolean()
-    .default(false)
-    .describe("Include zero-tab 5h/7d usage (30s cache) and per-slot usage for a configured account pool."),
+  ensureOpen: z.boolean().default(false).describe("Open Gemini tab if disconnected."),
+  bringToFront: z.boolean().default(false).describe("Activate tab (keep false)."),
+  includeUsage: z.boolean().default(false).describe("Include 5h/7d and per-slot usage."),
 };
 
 const USAGE_INPUT = {
-  authUser: z
-    .string()
-    .regex(/^\d+$/)
-    .optional()
-    .describe("Google multi-account slot index."),
-  forceRefresh: z
-    .boolean()
-    .default(false)
-    .describe("Bypass 30s cache."),
+  authUser: z.string().regex(/^\d+$/).optional().describe("Account slot."),
+  forceRefresh: z.boolean().default(false).describe("Bypass cache."),
 };
 
 const WAIT_FOR_READY_INPUT = {
@@ -65,6 +50,29 @@ const SCREENSHOT_INPUT = {
     .describe("Activate tab first if needed."),
 };
 
+const USAGE_SCHEMA_REMOVED_RE =
+  /(?:field does not exist.*ViewerRpcs\.getUserStatus|ViewerRpcs\.getUserStatus.*(?:does not exist|unimplemented))/i;
+
+function normalizeUsageSnapshot(
+  usage: UsageSnapshot,
+  extensionConnected: boolean,
+): UsageSnapshot & { mode?: string; usageFallback?: boolean; note?: string } {
+  const isSchemaRemoved =
+    !usage.ok &&
+    typeof usage.error === "string" &&
+    USAGE_SCHEMA_REMOVED_RE.test(usage.error);
+  if (isSchemaRemoved && extensionConnected) {
+    return {
+      ...usage,
+      ok: true,
+      mode: "passive_cooldown",
+      usageFallback: true,
+      note: "Upstream ViewerRpcs.getUserStatus is no longer exposed by Google; falling back to request-level passive cooldown and slot failover.",
+    };
+  }
+  return usage;
+}
+
 export function registerStatusTools(
   server: McpServer,
   driver: GeminiDriver,
@@ -74,8 +82,8 @@ export function registerStatusTools(
   server.registerTool(
     "gemini_status",
     {
-      title: "Gemini App Status",
-      description: "Inspect extension/tab connection, auth/verification state, active jobs, and optional usage quota.",
+      title: "Gemini Status",
+      description: "Inspect extension/tab connection, active jobs, and optional quota.",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -98,17 +106,21 @@ export function registerStatusTools(
         const bestUsageSlot =
           accounts?.find((a) => a.signedIn && a.supportsAdvancedModels)?.authUser ??
           accounts?.find((a) => a.signedIn)?.authUser;
-        let usage: UsageSnapshot | undefined;
-        let usageByAuthUser: Record<string, UsageSnapshot> | undefined;
+        const diagnostics = driver.getDiagnostics();
+        const extensionConnected = Boolean(diagnostics.extensionConnected);
+        let usage: ReturnType<typeof normalizeUsageSnapshot> | undefined;
+        let usageByAuthUser: Record<string, ReturnType<typeof normalizeUsageSnapshot>> | undefined;
         if (includeUsage && driver.getUsage) {
           const getUsage = driver.getUsage.bind(driver);
-          const readUsage = (authUser?: string) =>
-            getUsage(authUser === undefined ? undefined : { authUser }).catch((err) => ({
+          const readUsage = async (authUser?: string) => {
+            const raw = await getUsage(authUser === undefined ? undefined : { authUser }).catch((err) => ({
               ok: false,
               windows: [],
               fetchedAt: Date.now(),
               error: err instanceof Error ? err.message : String(err),
             }));
+            return normalizeUsageSnapshot(raw, extensionConnected);
+          };
           const pool = driver.config.authUserPool ?? [];
           if (pool.length > 0) {
             const entries = await Promise.all(pool.map(async (slot) => [slot, await readUsage(slot)] as const));
@@ -125,13 +137,13 @@ export function registerStatusTools(
             session.status === "awaiting_research_plan" ||
             (!ensureOpen &&
               session.status === "disconnected" &&
-              Boolean(driver.getDiagnostics().extensionConnected)),
+              extensionConnected),
           ...(activeJobId ? { activeJobId } : {}),
           ...(activeDomJobIds.length > 0 ? { activeDomJobIds } : {}),
           ...(activeFastJobIds.length > 0 ? { activeFastJobIds } : {}),
           ...(activeJobs.length > 0 ? { activeJobs } : {}),
           ...(recentJobs.length > 0 ? { recentJobs } : {}),
-          diagnostics: driver.getDiagnostics(),
+          diagnostics,
           cleanup,
           session,
           ...(usage ? { usage } : {}),
@@ -147,9 +159,8 @@ export function registerStatusTools(
   server.registerTool(
     "gemini_usage",
     {
-      title: "Gemini Web Usage & Quota",
-      description:
-        "Inspect live Gemini Web subscription tier, 5-hour window, and 7-day usage quota directly from the extension Service Worker without opening any browser tab (30s cache, 10m failure backoff).",
+      title: "Gemini Usage",
+      description: "Inspect Gemini Web tier and 5h/7d usage quota zero-tab (30s cache).",
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -170,23 +181,8 @@ export function registerStatusTools(
         }
         const targetAuthUser = authUser ?? (await jobManager.selectBestUsageSlot().catch(() => undefined));
         const usage = await driver.getUsage({ authUser: targetAuthUser, forceRefresh });
-        const isSchemaRemoved =
-          !usage.ok &&
-          typeof usage.error === "string" &&
-          /(?:field does not exist.*ViewerRpcs\.getUserStatus|ViewerRpcs\.getUserStatus.*(?:does not exist|unimplemented))/i.test(
-            usage.error,
-          );
-        if (isSchemaRemoved && Boolean(driver.getDiagnostics().extensionConnected)) {
-          return okToolResult({
-            ...(targetAuthUser ? { authUser: targetAuthUser } : {}),
-            ...usage,
-            ok: true,
-            mode: "passive_cooldown",
-            usageFallback: true,
-            note: "Upstream ViewerRpcs.getUserStatus is no longer exposed by Google; falling back to request-level passive cooldown and slot failover.",
-          });
-        }
-        return okToolResult({ ...(targetAuthUser ? { authUser: targetAuthUser } : {}), ...usage });
+        const normalized = normalizeUsageSnapshot(usage, Boolean(driver.getDiagnostics().extensionConnected));
+        return okToolResult({ ...(targetAuthUser ? { authUser: targetAuthUser } : {}), ...normalized });
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));
       }
@@ -264,19 +260,40 @@ export function registerStatusTools(
           ensureOpen: true,
           bringToFront,
         });
+        if (isGatedStatus(session) || !isConfiguredOrigin(session.url, driver.config.appUrl)) {
+          return okToolResult({
+            ok: false,
+            session: {
+              ...session,
+              actionRequired:
+                session.actionRequired ??
+                "Refusing to capture screenshot of gated, authentication, or off-origin page.",
+            },
+          });
+        }
         const buffer = await driver.captureScreenshot({
           fullPage,
           activateIfNeeded: bringToFront,
         });
 
-        if (savedPath) {
+        if (outputPath) {
+          // Re-validate immediately before filesystem write to shrink TOCTOU window
+          savedPath = validateSafeOutputPath(outputPath, {
+            outputRoot: driver.config.outputRoot,
+            allowedExtensions: [".png"],
+          });
           await fs.mkdir(path.dirname(savedPath), { recursive: true });
+          const finalPath = validateSafeOutputPath(outputPath, {
+            outputRoot: driver.config.outputRoot,
+            allowedExtensions: [".png"],
+          });
           try {
-            await fs.writeFile(savedPath, buffer, { flag: "wx" });
+            await fs.writeFile(finalPath, buffer, { flag: "wx" });
+            savedPath = finalPath;
           } catch (err) {
             if ((err as NodeJS.ErrnoException).code === "EEXIST") {
               return errorToolResult(
-                `Refusing to overwrite existing file at "${savedPath}". Choose a new .png path.`,
+                `Refusing to overwrite existing file at "${finalPath}". Choose a new .png path.`,
               );
             }
             throw err;

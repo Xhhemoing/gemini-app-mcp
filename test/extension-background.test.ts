@@ -1,3 +1,4 @@
+import { readWorkerSource } from "./worker-source.js";
 import { mkdtemp, readFile, rm, stat, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -122,7 +123,7 @@ it.each([
   ["/app", "generating", false, null],
   ["/app", "ready", true, null],
 ])("recycles only an inactive, ready managed tab (%s, %s, %s)", async (pathname, status, active, expected) => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const tab = { id: 23, windowId: 4, url: "https://gemini.google.com" + pathname, active };
   const noListener = { addListener: () => {} };
   const remove = vi.fn(async () => {});
@@ -166,7 +167,7 @@ it.each([
 });
 
 it("recycles an idle managed tab after a service-worker restart using persisted state", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const tab = { id: 23, windowId: 4, url: "https://gemini.google.com/app/abc", active: false };
   const noListener = { addListener: () => {} };
   let removed = false;
@@ -217,7 +218,7 @@ it("recycles an idle managed tab after a service-worker restart using persisted 
 });
 
 it("navigates only the managed tab after Gemini leaves stale turns, without collapsing its group", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const tab = { id: 23, windowId: 4, groupId: 7, url: "https://gemini.google.com/app" };
   const onUpdated = new Set<TabUpdateListener>();
   const noListener = { addListener: () => {} };
@@ -322,7 +323,7 @@ it("flushes hidden-tab requestAnimationFrame chains and finite UI animations on 
 });
 
 it("fetches Gemini Web 5-hour and 7-day usage quota via GraphQL without opening any tab and caches 30s", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const tabsCreate = vi.fn();
   const fetchMock = vi.fn(async (url: string) => ({
@@ -415,8 +416,8 @@ it("fetches Gemini Web 5-hour and 7-day usage quota via GraphQL without opening 
   expect(second.cached).toBe(true);
 });
 
-it("executes direct StreamGenerate fast_generate without opening tabs, parses model identity, and deletes temp chat when inner[49]=40", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+it.each(["4 Carbon", null])("executes fast_generate without tabs, preserves reported identity %s and deletes temp chat", async (identity) => {
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const tabsCreate = vi.fn();
   const seenRequests: Array<{ url: string; method?: string; headers?: Record<string, string>; body?: string }> = [];
@@ -441,7 +442,7 @@ it("executes direct StreamGenerate fast_generate without opening tabs, parses mo
         "cf41b0e0dd7d53e5",
         null,
         null,
-        "4 Carbon",
+        identity,
       ];
       return {
         ok: true,
@@ -485,7 +486,7 @@ it("executes direct StreamGenerate fast_generate without opening tabs, parses mo
   expect(result).toMatchObject({
     text: "[cite_start]FAST_CARBON_REPLY [cite: 1]",
     thoughts: "Thought chain",
-    reportedModel: "4 Carbon",
+    reportedModel: identity,
     remoteConversationId: "temp_998877",
     conversationId: null,
     temporaryActive: true,
@@ -497,7 +498,7 @@ it("executes direct StreamGenerate fast_generate without opening tabs, parses mo
 });
 
 it("uploads attachments via content-push, supports multi-turn inner[2], coalesces SNlM0e, and isolates per-slot tabs", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   let appFetches = 0;
   const createdTabs: Array<{ id: number; url: string; active: boolean; status: string }> = [];
@@ -676,7 +677,7 @@ it("keeps managed tab accounts isolated and uses the default session account for
       action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     },
   });
-  vm.runInContext(await readFile("extension/background.js", "utf8"), context);
+  vm.runInContext(await readWorkerSource(), context);
   const run = (code: string) => vm.runInContext(code, context);
   await run(`handleRpcMethod("ensure_ready", { authUser: "2" })`);
   await run(`handleRpcMethod("ensure_ready", { tabSlot: "alpha", authUser: "3" })`);
@@ -699,7 +700,7 @@ it("keeps managed tab accounts isolated and uses the default session account for
 });
 
 it("aborts in-flight fast_generate fetch via cancel_fast_generate and hydrates persisted slotManagedTabs", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const sessionStore: Record<string, unknown> = { slotManagedTabs: { job_persisted: 777 } };
   let aborted = false;
@@ -843,7 +844,7 @@ it.each(["remote", "explicit"])("aborts and cleans up a deferred fast job on %s 
       action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     },
   });
-  vm.runInContext(await readFile("extension/background.js", "utf8"), context);
+  vm.runInContext(await readWorkerSource(), context);
   await vm.runInContext(`connectBridge()`, context);
   vm.runInContext(`socketAuthenticated = true; sessionAuthUser = "4"; scheduleReconnect = () => {};`, context);
 
@@ -875,7 +876,7 @@ it.each(["remote", "explicit"])("aborts and cleans up a deferred fast job on %s 
 });
 
 it("extracts Field 43 citations, Field 7 generated images, detects model downgrade, mounts gemId, and runs batchexecute RPCs zero-tab", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const tabsCreate = vi.fn();
   let streamBodySeen = "";
@@ -1036,7 +1037,7 @@ it("extracts Field 43 citations, Field 7 generated images, detects model downgra
 });
 
 it("handles fast_delete_conversations normalization, XSRF retry, wrb.fr null success, and stream-abort CID cleanup", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const calls: Array<{ url: string; body: string }> = [];
   let deleteAttempt = 0;
@@ -1143,7 +1144,7 @@ it("handles fast_delete_conversations normalization, XSRF retry, wrb.fr null suc
 });
 
 it("fast_list_conversations uses unpartitioned recent filter (field 10) and paginates cursors without corrupting pinned flags", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const maZiqcPayloads: string[] = [];
 
@@ -1227,7 +1228,7 @@ it("fast_list_conversations uses unpartitioned recent filter (field 10) and pagi
 });
 
 it.each(["complete", "timeout", "partial"])("runs zero-tab Deep Research through plan confirmation and handles %s polling", async (outcome) => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const tabsCreate = vi.fn();
   const streamPayloads: Array<unknown[]> = [];
@@ -1520,7 +1521,7 @@ it("detaches confirmed Deep Research to zero-tab cloud polling (closes tab immed
 });
 
 it("fast_get_conversation parses hNvQHb turns chronologically and hydrates deferred artifacts via vCj0tc", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const fetchMock = vi.fn(async (url: string) => {
     if (url.endsWith("/app")) {
@@ -1662,7 +1663,7 @@ it("prevents idle Chrome lag: page-awake stays native when visible+unfocused and
 });
 
 it("defaults omitted model to Carbon with high thinking (never Hydrogen), mounts notebookIds in field 12, and runs NXpLKc / XPSWpd / Jba3ib zero-tab", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const streamPayloads: unknown[][] = [];
   const rpcBodies: Array<{ rpc: string; body: string }> = [];
@@ -1818,7 +1819,7 @@ it("defaults omitted model to Carbon with high thinking (never Hydrogen), mounts
 });
 
 it("v2.9: sets native isTemporaryChat header flag (field 8=1), falls back to canvasArtifact text instead of no-content error, and polls Remy inProgress subagent via hNvQHb", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const capturedModelHeaders: string[] = [];
   let streamTurn = 0;
@@ -1934,7 +1935,7 @@ it("v2.9: sets native isTemporaryChat header flag (field 8=1), falls back to can
 });
 
 it("v2.10: parses real nQd oneof task statuses/timestamps, defaults weekly daysOfWeek, binds modelId, and updates tasks via HRoTod", async () => {
-  const source = await readFile("extension/background.js", "utf8");
+  const source = await readWorkerSource();
   const noListener = { addListener: () => {} };
   const rpcCalls: Array<{ rpc: string; payload: unknown }> = [];
 
@@ -2196,4 +2197,52 @@ it("preserves partial streamed text on timeout, trims inline preview when saveTo
     manager.dispose();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it("parseStreamGenerateFrames detects wrb.fr row[5] BardErrorInfo 1095 throttle, code 7 auth error, and captures rawSample", async () => {
+  const source = await readWorkerSource();
+  const noListener = { addListener: () => {} };
+  const ctx = vm.createContext({
+    URL,
+    setTimeout,
+    clearTimeout,
+    chrome: {
+      runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: {
+        local: { get: async () => ({ token: "placeholder".repeat(4), enabled: false }) },
+        session: { get: async () => ({}), set: async () => {} },
+      },
+      windows: { get: async () => ({ type: "normal", focused: true }), getAll: async () => [] },
+      scripting: { executeScript: async () => [] },
+      tabs: { onRemoved: noListener, onUpdated: noListener },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    },
+  });
+  vm.runInContext(source, ctx);
+  const throttleBody = [
+    ")]}'",
+    "",
+    "121",
+    '[["wrb.fr",null,null,null,null,[8,null,[["type.googleapis.com/assistant.boq.bard.application.BardErrorInfo",[1095]]]]]]',
+    "53",
+    '[["di",98],["af.httprm",98,"781822208095571907"]]',
+  ].join("\n");
+  const parsedThrottle = vm.runInContext(
+    `parseStreamGenerateFrames(${JSON.stringify(throttleBody)})`,
+    ctx,
+  );
+  expect(parsedThrottle.throttleError).toBe(true);
+  expect(parsedThrottle.authError).toBe(false);
+  expect(parsedThrottle.rpcErrors.length).toBe(1);
+  expect(parsedThrottle.rpcErrors[0]).toContain("1095");
+  expect(parsedThrottle.rawSample).toContain("BardErrorInfo");
+
+  const authBody = ")]}'\n\n[[\"wrb.fr\",null,null,null,null,[7]]]";
+  const parsedAuth = vm.runInContext(
+    `parseStreamGenerateFrames(${JSON.stringify(authBody)})`,
+    ctx,
+  );
+  expect(parsedAuth.authError).toBe(true);
+  expect(parsedAuth.throttleError).toBe(false);
 });

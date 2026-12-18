@@ -40,7 +40,7 @@ export class SessionStore {
 
   constructor(readonly filePath: string) {}
 
-  private async load(forceFresh = false): Promise<SessionStoreData> {
+  private async load(forceFresh = false, forWrite = false): Promise<SessionStoreData> {
     if (this.cache && !forceFresh) {
       const st = await fs.stat(this.filePath).catch(() => null);
       if (st && st.mtimeMs === this.cacheMtimeMs) return this.cache;
@@ -57,14 +57,27 @@ export class SessionStore {
         this.cacheMtimeMs = st.mtimeMs;
         return this.cache;
       }
+      if (forWrite) {
+        const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
+        await fs.rename(this.filePath, backupPath);
+      }
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code && code !== "ENOENT") {
-        // Non-ENOENT filesystem error -> return empty without destroying file
-      } else if (!code) {
-        // Corrupted JSON -> preserve backup before starting clean
+      if (code === "ENOENT") {
+        // File does not exist yet -> safe to initialize empty store
+      } else if (code) {
+        // Non-ENOENT filesystem error (e.g. EACCES/EBUSY): never overwrite existing
+        // sessions file with an empty map during a write mutation.
+        if (forWrite) throw err;
+      } else {
+        // Corrupted JSON -> preserve backup before starting clean; if backup fails
+        // on a write path, abort rather than silently destroying existing sessions.
         const backupPath = `${this.filePath}.corrupt.${Date.now()}`;
-        await fs.rename(this.filePath, backupPath).catch(() => {});
+        if (forWrite) {
+          await fs.rename(this.filePath, backupPath);
+        } else {
+          await fs.rename(this.filePath, backupPath).catch(() => {});
+        }
       }
     }
     this.cache = { version: 2, sessions: {} };
@@ -119,7 +132,7 @@ export class SessionStore {
     touch?: boolean;
   }): Promise<ManagedSessionRecord> {
     return this.mutate(async () => {
-      const data = await this.load(true);
+      const data = await this.load(true, true);
       const existing = Object.hasOwn(data.sessions, params.sessionKey) ? data.sessions[params.sessionKey] : undefined;
       const existingCanon = extractCanonicalConversationId(existing?.conversationId);
       const nextCanon = extractCanonicalConversationId(params.conversationId);
@@ -180,7 +193,7 @@ export class SessionStore {
   ): Promise<ManagedSessionRecord[]> {
     return this.mutate(async () => {
       if (ttlMs <= 0) return [];
-      const data = await this.load(true);
+      const data = await this.load(true, true);
       const expired = Object.values(data.sessions).filter((record) =>
         record.origin === "mcp" &&
         nowMs - Date.parse(record.updatedAt) >= ttlMs &&
@@ -188,10 +201,14 @@ export class SessionStore {
       );
       if (expired.length === 0) return expired;
       await beforeRemove?.(expired);
+      // Re-check protection after async beforeRemove so a session leased during
+      // the await is never deleted out from under an active job.
+      const stillExpired = expired.filter((record) => !isProtected(record));
+      if (stillExpired.length === 0) return [];
       const sessions = { ...data.sessions };
-      for (const record of expired) delete sessions[record.sessionKey];
+      for (const record of stillExpired) delete sessions[record.sessionKey];
       await this.save({ ...data, sessions });
-      return expired;
+      return stillExpired;
     });
   }
 
@@ -200,7 +217,7 @@ export class SessionStore {
     beforeRemove?: (record: ManagedSessionRecord, records: ManagedSessionRecord[]) => Promise<void>,
   ): Promise<boolean> {
     return this.mutate(async () => {
-      const data = await this.load(true);
+      const data = await this.load(true, true);
       if (!Object.hasOwn(data.sessions, sessionKey)) return false;
       await beforeRemove?.(data.sessions[sessionKey]!, Object.values(data.sessions));
       const sessions = { ...data.sessions };
@@ -212,7 +229,7 @@ export class SessionStore {
 
   clear(beforeRemove?: (records: ManagedSessionRecord[]) => Promise<void>): Promise<number> {
     return this.mutate(async () => {
-      const data = await this.load(true);
+      const data = await this.load(true, true);
       const records = Object.values(data.sessions);
       if (records.length > 0) {
         await beforeRemove?.(records);

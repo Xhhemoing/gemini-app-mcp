@@ -66,8 +66,16 @@ export function registerHistoryTools(
     async ({ conversationId, lastNTurns, includeThoughts, authUser }) => {
       try {
         let targetSlot = authUser;
-        if (conversationId && driver.connectionMode === "extension" && targetSlot === undefined) {
-          targetSlot = conversationId.trim().match(/^(?:https?:\/\/[^/]+)?\/?u\/(\d+)\//i)?.[1];
+        if (conversationId) {
+          const urlSlot = conversationId.trim().match(/^(?:https?:\/\/[^/]+)?\/?u\/(\d+)\//i)?.[1];
+          if (urlSlot !== undefined && targetSlot !== undefined && urlSlot !== targetSlot) {
+            return errorToolResult(
+              `Conflicting account slot: URL targets "/u/${urlSlot}/" but authUser="${targetSlot}" was passed.`,
+            );
+          }
+          if (targetSlot === undefined) {
+            targetSlot = urlSlot;
+          }
           if (targetSlot === undefined) {
             const id = extractCanonicalConversationId(conversationId);
             const slots = new Set((await sessionStore.list())
@@ -144,6 +152,9 @@ export function registerHistoryTools(
         }
 
         const readTurns = async () => {
+          if (!conversationId && targetSlot !== undefined) {
+            await driver.ensureReady({ navigateIfNeeded: true, authUser: targetSlot });
+          }
           if (!conversationId || targetSlot === undefined || driver.connectionMode !== "extension") {
             const preSession = await driver.inspectSession({ ensureOpen: true });
             if (isGatedStatus(preSession)) {
@@ -187,25 +198,21 @@ export function registerHistoryTools(
           });
         };
 
-        if (conversationId) {
-          const lease = await jobManager.withExclusiveLease("get_conv", readTurns);
-          if (!lease.acquired) {
-            const session = await driver.inspectSession({ ensureOpen: false });
-            return okToolResult({
-              ok: false,
-              busy: true,
-              activeJobId: lease.activeJobId,
-              session: {
-                ...session,
-                actionRequired: `Managed tab is reserved by active job "${lease.activeJobId}". Cannot navigate while running.`,
-              },
-              turns: [],
-            });
-          }
-          return lease.value;
+        const lease = await jobManager.withExclusiveLease("get_conv", readTurns);
+        if (!lease.acquired) {
+          const session = await driver.inspectSession({ ensureOpen: false });
+          return okToolResult({
+            ok: false,
+            busy: true,
+            activeJobId: lease.activeJobId,
+            session: {
+              ...session,
+              actionRequired: `Managed tab is reserved by active job "${lease.activeJobId}". Cannot read or navigate while running.`,
+            },
+            turns: [],
+          });
         }
-
-        return await readTurns();
+        return lease.value;
       } catch (err) {
         return errorToolResult(err instanceof Error ? err.message : String(err));
       }

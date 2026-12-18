@@ -251,4 +251,58 @@ describe("artifacts & session store safety", () => {
     await expect(prepareUploadFiles([bridgeFile])).rejects.toThrow(/Blocked sensitive file upload/i);
     await expect(prepareUploadFiles([pemFile])).rejects.toThrow(/Blocked sensitive file upload/i);
   });
+
+  it("blocks plaintext secrets in normal filenames and honors wildcard .gitignore patterns during packing", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-content-secret-test-"));
+    dirs.push(root);
+
+    await fs.writeFile(path.join(root, ".gitignore"), "*.local.json\nprivate/*\n", "utf8");
+    await fs.mkdir(path.join(root, "private"), { recursive: true });
+    await fs.writeFile(path.join(root, "app.ts"), "export const ok = true;\n", "utf8");
+    await fs.writeFile(path.join(root, "dev.local.json"), "{\"debug\":true}\n", "utf8");
+    await fs.writeFile(path.join(root, "private", "notes.txt"), "do not pack\n", "utf8");
+    const leakFile = path.join(root, "harmless-notes.txt");
+    await fs.writeFile(leakFile, "token=sk-1234567890abcdefghijklmnop\n", "utf8");
+
+    const packed = await prepareUploadFiles([root]);
+    const decoded = Buffer.from(packed[0].base64, "base64").toString("utf8");
+    expect(decoded).toContain("app.ts");
+    expect(decoded).not.toContain("dev.local.json");
+    expect(decoded).not.toContain("do not pack");
+    expect(decoded).not.toContain("sk-1234567890abcdefghijklmnop");
+
+    await expect(prepareUploadFiles([leakFile])).rejects.toThrow(/plaintext private key or API secret/i);
+  });
+
+  it("honors nested subdirectory .gitignore rules and atomically replaces overwritten reports", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-nested-ignore-test-"));
+    dirs.push(root);
+
+    await fs.mkdir(path.join(root, "sub"), { recursive: true });
+    await fs.writeFile(path.join(root, "sub", ".gitignore"), "secret-notes.txt\n", "utf8");
+    await fs.writeFile(path.join(root, "sub", "public.ts"), "export const v = 1;\n", "utf8");
+    await fs.writeFile(path.join(root, "sub", "secret-notes.txt"), "private sub content\n", "utf8");
+
+    const packed = await prepareUploadFiles([root]);
+    const decoded = Buffer.from(packed[0].base64, "base64").toString("utf8");
+    expect(decoded).toContain("sub/public.ts");
+    expect(decoded).not.toContain("private sub content");
+
+    const reportPath = path.join(root, "report.md");
+    await saveReportToFile(reportPath, "# v1\n", { outputRoot: root, overwrite: true });
+    await saveReportToFile(reportPath, "# v2\n", { outputRoot: root, overwrite: true });
+    expect(await fs.readFile(reportPath, "utf8")).toBe("# v2\n");
+    const leftovers = (await fs.readdir(root)).filter((name) => name.endsWith(".tmp"));
+    expect(leftovers).toEqual([]);
+  });
+
+  it("handles odd-length UTF-16BE BOM files without throwing ERR_INVALID_BUFFER_SIZE during secret scan", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-utf16be-odd-"));
+    dirs.push(root);
+    const oddFile = path.join(root, "truncated.txt");
+    // 0xFE 0xFF BOM + 3 bytes ("A" in UTF-16BE + 1 trailing byte) => 5 bytes total (odd!)
+    await fs.writeFile(oddFile, Buffer.from([0xfe, 0xff, 0x00, 0x41, 0x00]));
+    const uploaded = await prepareUploadFiles([oddFile]);
+    expect(uploaded).toHaveLength(1);
+  });
 });

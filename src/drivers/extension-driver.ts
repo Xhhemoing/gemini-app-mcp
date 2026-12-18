@@ -29,34 +29,7 @@ import type {
   RawConversationTurn,
   SubmitPromptResult,
 } from "./types.js";
-
-function isExtensionVersionAtLeast(
-  raw: string | null | undefined,
-  major: number,
-  minor: number,
-  patch: number,
-): boolean {
-  if (!raw) return false;
-  const parts = raw.trim().split(".").map((n) => Number.parseInt(n, 10));
-  if (parts.length < 2 || parts.some((n) => !Number.isFinite(n))) return false;
-  const [a, b, c = 0] = parts;
-  if (a !== major) return a > major;
-  if (b !== minor) return b > minor;
-  return c >= patch;
-}
-
-function withAuthUserUrl(appUrl: string, authUser?: string): string {
-  if (!authUser) return appUrl;
-  try {
-    const parsed = new URL(appUrl);
-    if (parsed.hostname.toLowerCase() === "gemini.google.com") {
-      return `https://gemini.google.com/u/${encodeURIComponent(authUser)}/app`;
-    }
-    return appUrl;
-  } catch {
-    return appUrl;
-  }
-}
+import { isExtensionVersionAtLeast, withAuthUserUrl } from "./extension-utils.js";
 
 export class ExtensionDriver implements GeminiDriver {
   readonly connectionMode: ConnectionMode = "extension";
@@ -134,6 +107,18 @@ export class ExtensionDriver implements GeminiDriver {
 
   isConnected(): boolean {
     return this.bridge.isClientConnected();
+  }
+
+  onAccountPrefs(
+    listener: (prefs: { primarySlot?: string | null; authUserPool?: string[] }) => void,
+  ): () => void {
+    return typeof this.bridge.onAccountPrefs === "function"
+      ? this.bridge.onAccountPrefs(listener)
+      : () => {};
+  }
+
+  syncAccountPrefs(prefs: { primarySlot?: string | null; authUserPool?: string[] }): void {
+    this.bridge.sendAccountPrefs?.(prefs);
   }
 
   async withDomLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -375,13 +360,13 @@ export class ExtensionDriver implements GeminiDriver {
             },
           };
         }
-        if (opts?.fastOnly) {
+        if (opts?.fastOnly || opts?.authUser !== undefined) {
           return { currentModel: null, models: [] };
         }
         // Fall back to DOM model switcher
       }
     }
-    if (opts?.fastOnly) {
+    if (opts?.fastOnly || opts?.authUser !== undefined) {
       return { currentModel: null, models: [] };
     }
     return this.withDomLock(async () => {
@@ -629,9 +614,14 @@ export class ExtensionDriver implements GeminiDriver {
       throw new Error("FAST_PATH_SKIP: non-production appUrl uses DOM driver.");
     }
     if (!this.bridge.isClientConnected()) {
-      throw new Error(
-        `FAST_TRANSPORT_UNAVAILABLE: Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
-      );
+      const reconnected = this.bridge.waitForClientConnected
+        ? await this.bridge.waitForClientConnected(12_000)
+        : false;
+      if (!reconnected) {
+        throw new Error(
+          `FAST_TRANSPORT_UNAVAILABLE: Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+        );
+      }
     }
     const feature = opts.feature ?? "default";
     if (feature !== "default" && !isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 6, 0)) {
@@ -646,10 +636,12 @@ export class ExtensionDriver implements GeminiDriver {
     const hardTimeoutMs = timeoutMs + 15_000;
     const idleTimeoutMs =
       feature === "deep_research"
-        ? Math.min(210_000, Math.max(120_000, timeoutMs + 10_000))
+        ? Math.min(240_000, Math.max(120_000, timeoutMs + 10_000))
         : isCarbon
-          ? Math.min(210_000, Math.max(120_000, timeoutMs + 10_000))
-          : Math.min(135_000, Math.max(100_000, timeoutMs + 10_000));
+          ? Math.min(300_000, Math.max(180_000, timeoutMs + 10_000))
+          : timeoutMs > 600_000
+            ? Math.min(300_000, Math.max(150_000, timeoutMs + 10_000))
+            : Math.min(150_000, Math.max(100_000, timeoutMs + 10_000));
     return this.bridge.callRpc<FastGenerateResult>(
       "fast_generate",
       {
@@ -698,9 +690,14 @@ export class ExtensionDriver implements GeminiDriver {
       throw new Error("FAST_PATH_SKIP: non-production appUrl uses DOM driver.");
     }
     if (!this.bridge.isClientConnected()) {
-      throw new Error(
-        `FAST_TRANSPORT_UNAVAILABLE: Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
-      );
+      const reconnected = this.bridge.waitForClientConnected
+        ? await this.bridge.waitForClientConnected(8_000)
+        : false;
+      if (!reconnected) {
+        throw new Error(
+          `FAST_TRANSPORT_UNAVAILABLE: Chrome extension is not connected to ws://127.0.0.1:${this.bridge.port}/gemini-mcp.`,
+        );
+      }
     }
     if (!isExtensionVersionAtLeast(this.bridge.extensionVersion, 2, 6, 0)) {
       throw new Error("FAST_PATH_SKIP: Extension < 2.6.0 does not support zero-tab conversation read.");

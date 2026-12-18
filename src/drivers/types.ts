@@ -73,6 +73,7 @@ export interface FastGenerateResult {
   conversationId: string | null;
   remoteConversationId?: string | null;
   authUser?: string;
+  accountIdentity?: string;
   temporaryDeleteError?: string;
   orphanConversationIds?: string[];
   responseId?: string | null;
@@ -249,6 +250,8 @@ export interface GeminiDriver {
   cancelFastGenerate?(jobId: string): Promise<boolean>;
   deleteConversations?(conversationIds: string[], opts?: { authUser?: string }): Promise<DeleteConversationsResult>;
   onConnected?(listener: () => void): () => void;
+  onAccountPrefs?(listener: (prefs: { primarySlot?: string | null; authUserPool?: string[] }) => void): () => void;
+  syncAccountPrefs?(prefs: { primarySlot?: string | null; authUserPool?: string[] }): void;
   supportsTabSlots?(): boolean;
   runInTabSlot?<T>(slot: string, fn: () => Promise<T>): Promise<T>;
   releaseTabSlotMutex?(slot: string): void;

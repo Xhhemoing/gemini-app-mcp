@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { JobManager } from "../src/core/job-manager.js";
 import { SessionStore } from "../src/core/session-store.js";
+import { SlotCapabilityRouter } from "../src/core/slot-capabilities.js";
 import type { GeminiDriver } from "../src/drivers/types.js";
 import type { UsageSnapshot } from "../src/types.js";
 
@@ -38,6 +39,65 @@ function makeUsage(tier: string | null, fiveHourUsed = 10, ok = true, error?: st
 }
 
 describe("SlotCapabilityRouter & JobManager auto-detection of unsupported accounts", () => {
+  it.each([
+    ["temporary", "Model switcher menu overlay did not open.", true],
+    ["session", "select_model timed out", true],
+    ["session", 'Model "4 Neon" is currently disabled/unavailable in Gemini App.', false],
+  ] as const)("keeps Neon availability accurate after %s selection error: %s", async (isolation, error, usable) => {
+    const selectModel = vi.fn().mockRejectedValueOnce(new Error(error));
+    const fastGenerate = vi.fn(async () => ({
+      text: "verified", reportedModel: "4 Neon High", authUser: "1",
+      conversationId: null, temporaryActive: true, url: "https://gemini.google.com/u/1/app",
+    }));
+    const driver = {
+      connectionMode: "extension",
+      config: { appUrl: "https://gemini.google.com/app", authUserPool: ["0","1"], quiescenceMs: 50 },
+      getUsage: async () => makeUsage("TIER2"),
+      ensureReady: async () => {},
+      startNewChat: async () => ({ temporaryActive: false }),
+      inspectSession: async () => ({ status: "ready", url: "https://gemini.google.com/u/1/app",
+        conversationId: null, currentModel: "4 Carbon", temporaryActive: false }),
+      selectModel,
+    };
+    const manager = new JobManager(driver as unknown as GeminiDriver, await makeStore());
+    const ask = { authUser: "1", prompt: "check model", model: "Neon", wait: true };
+    try {
+      await expect(manager.submitAsk({ ...ask, isolation })).rejects.toThrow(error);
+      Object.assign(driver, { fastGenerate });
+      const result = await manager.submitAsk(ask);
+      expect(result.ok).toBe(usable);
+      expect(fastGenerate).toHaveBeenCalledTimes(usable ? 1 : 0);
+      const slot = (await manager.getAccountCapabilities()).find(s => s.authUser === "1");
+      expect(slot?.unavailableModels ?? []).toEqual(usable ? [] : ["neon"]);
+      if (!usable) expect(result.job?.error).toContain("explicitly disabled");
+    } finally { manager.dispose(); }
+  });
+
+  it("rejects lower-tier Neon output and confines the penalty to the reporting slot", async () => {
+    const driver = {
+      connectionMode: "extension",
+      config: { appUrl: "https://gemini.google.com/app", authUserPool: ["0","1"], quiescenceMs: 50 },
+      getUsage: async () => makeUsage("TIER2"),
+      fastGenerate: vi.fn(async ({authUser}: {authUser: string}) => ({
+        text: "answer", reportedModel: authUser === "1" ? "Everyday help" : "4 Neon High",
+        modelDowngraded: false, authUser, conversationId: null, temporaryActive: true,
+        url: "https://gemini.google.com/app",
+      })),
+    };
+    const manager = new JobManager(driver as unknown as GeminiDriver, await makeStore());
+    const ask = { authUser: "1", prompt: "check model", model: "Neon", wait: true };
+    try {
+      const first = await manager.submitAsk(ask);
+      expect(first.job?.error).toContain("MODEL_MISMATCH");
+      expect(first.job?.response).toBeUndefined();
+      const blocked = await manager.submitAsk(ask);
+      expect(blocked.job?.error).toContain("Neon -> Everyday help");
+      const other = await manager.submitAsk({...ask,authUser:"0"});
+      expect(other.ok).toBe(true);
+      expect(driver.fastGenerate).toHaveBeenCalledTimes(2);
+    } finally { manager.dispose(); }
+  });
+
   it("skips TIER0 slot in authUserPool and routes Carbon/Neon strictly to TIER2", async () => {
     const seen: Array<string | undefined> = [];
     const manager = new JobManager(
@@ -539,5 +599,205 @@ describe("SlotCapabilityRouter & JobManager auto-detection of unsupported accoun
     } finally {
       manager.dispose();
     }
+  });
+
+  it("drops stale probe commits after invalidateAll and preserves concurrent downgrades during listModels", async () => {
+    let releaseStaleUsage!: () => void;
+    let releaseListModels!: () => void;
+    let usageCalls = 0;
+    let listModelCalls = 0;
+    const getUsage = vi.fn(async (opts?: { authUser?: string }) => {
+      if (opts?.authUser && opts.authUser !== "1") {
+        return {
+          authUser: opts.authUser,
+          ok: false,
+          windows: [],
+          fetchedAt: Date.now(),
+          error: "NEEDS_LOGIN: not signed in",
+        };
+      }
+      usageCalls += 1;
+      if (usageCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseStaleUsage = resolve;
+        });
+      }
+      return {
+        authUser: "1",
+        ok: true,
+        subscriptionTier: "GOOGLE_AI_ULTRA",
+        windows: [],
+        fetchedAt: Date.now(),
+      };
+    });
+    const listModels = vi.fn(async () => {
+      listModelCalls += 1;
+      if (listModelCalls === 1) {
+        await new Promise<void>((resolve) => {
+          releaseListModels = resolve;
+        });
+      }
+      return {
+        currentModel: null,
+        models: [
+          { label: "4 Carbon", description: "Code", selected: false, disabled: false },
+          { label: "4 Neon", description: "Analysis", selected: false, disabled: false },
+        ],
+      };
+    });
+
+    const router = new SlotCapabilityRouter(
+      {
+        connectionMode: "extension",
+        config: {
+          appUrl: "https://gemini.google.com/u/1/app",
+          quiescenceMs: 50,
+          authUser: "1",
+          authUserPool: ["1"],
+        },
+        getUsage,
+        listModels,
+      } as unknown as GeminiDriver,
+      () => 0,
+      () => 0,
+    );
+
+    // 1. Start probe, then invalidateAll before it resolves -> stale result must NOT repopulate cache
+    const staleProbe = router.probeSlot("1", true);
+    router.invalidateAll();
+    releaseStaleUsage();
+    const staleRes = await staleProbe;
+    expect(staleRes).toBeNull();
+
+    // 2. Subsequent non-forced probe must miss cache (calls getUsage again); while awaiting listModels,
+    // recordModelUnavailable runs and must be preserved when the probe commits.
+    const liveProbe = router.probeSlot("1", false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(getUsage).toHaveBeenCalledTimes(2);
+    router.recordModelUnavailable("1", "Carbon");
+    releaseListModels();
+    const liveRes = await liveProbe;
+    expect(liveRes?.unsupportedModels?.has("carbon")).toBe(true);
+    const decision = await router.resolveSlotForAsk({ model: "Carbon" });
+    expect(decision.blockedReason).toContain("UNSUPPORTED_ACCOUNT_MODEL");
+  });
+
+  it("marks slot signedIn=false when listModels returns needs_login gateSnapshot or fastGenerate throws NEEDS_LOGIN, failing over cleanly", async () => {
+    const seen: Array<string | undefined> = [];
+    const manager = new JobManager(
+      {
+        connectionMode: "extension",
+        config: {
+          appUrl: "https://gemini.google.com/app",
+          quiescenceMs: 50,
+          authUserPool: ["0", "2"],
+        },
+        // Simulate Google multi-login redirect where getUsage("2") returns cached default TIER2
+        getUsage: vi.fn(async () => makeUsage("TIER2", 5)),
+        listModels: vi.fn(async ({ authUser }: { authUser?: string }) => {
+          if (authUser === "2") {
+            return {
+              currentModel: null,
+              models: [],
+              gateSnapshot: {
+                status: "needs_login" as const,
+                url: "https://gemini.google.com/u/2/app",
+                conversationId: null,
+                title: null,
+                currentModel: null,
+                connectionMode: "extension" as const,
+                actionRequired: "Google session is not signed in or expired in Chrome.",
+              },
+            };
+          }
+          return {
+            currentModel: "4 Carbon",
+            models: [{ label: "4 Carbon", selected: true, disabled: false }],
+          };
+        }),
+        fastGenerate: vi.fn(async (params: { authUser?: string }) => {
+          seen.push(params.authUser);
+          if (params.authUser === "2") {
+            throw new Error("NEEDS_LOGIN: Google session is not signed in or expired in Chrome.");
+          }
+          return {
+            text: "healthy-slot-0",
+            requestedModel: "Carbon",
+            reportedModel: "4 Carbon",
+            conversationId: null,
+            remoteConversationId: "cid_ok",
+            authUser: params.authUser ?? "0",
+            temporaryActive: true,
+            url: "https://gemini.google.com/u/0/app",
+          };
+        }),
+        deleteConversations: vi.fn(async (ids: string[]) => ({ deleted: ids, failed: [] })),
+      } as unknown as GeminiDriver,
+      await makeStore(),
+    );
+
+    try {
+      for (let i = 0; i < 3; i++) {
+        const res = await manager.submitAsk({ prompt: `ask-${i}`, model: "Carbon", wait: true });
+        expect(res.ok).toBe(true);
+      }
+      expect(seen).toEqual(["0", "0", "0"]);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("invalidates in-flight probeSlot when recordSlotSignedOut fires concurrently so signed-out slots cannot resurrect", async () => {
+    let resolveUsage!: (val: UsageSnapshot) => void;
+    const router = new SlotCapabilityRouter(
+      {
+        config: { appUrl: "https://gemini.google.com/app", authUserPool: ["0"] },
+        getUsage: vi.fn(
+          () =>
+            new Promise<UsageSnapshot>((resolve) => {
+              resolveUsage = resolve;
+            }),
+        ),
+        listModels: vi.fn(async () => ({
+          currentModel: null,
+          models: [{ label: "4 Carbon", description: "Code", selected: false, disabled: false }],
+        })),
+      } as unknown as GeminiDriver,
+      () => 0,
+      () => 0,
+    );
+
+    const inflight = router.probeSlot("0", true);
+    router.recordSlotSignedOut("0", "NEEDS_LOGIN");
+    resolveUsage(makeUsage("TIER2", 10));
+    await inflight;
+
+    const cached = await router.probeSlot("0", false);
+    expect(cached?.signedIn).toBe(false);
+  });
+
+  it("refuses to phantom-revive a signed-out slot when usage RPC is unsupported and listModels returns no fresh models", async () => {
+    const router = new SlotCapabilityRouter(
+      {
+        config: { appUrl: "https://gemini.google.com/app", authUserPool: ["2"] },
+        getUsage: vi.fn(async () => ({
+          ok: false,
+          error: "ViewerRpcs schema unsupported",
+        })),
+        listModels: vi.fn(async () => ({
+          currentModel: null,
+          models: [],
+        })),
+      } as unknown as GeminiDriver,
+      () => 0,
+      () => 0,
+    );
+
+    router.recordSlotSignedOut("2", "NEEDS_LOGIN");
+    const probed = await router.probeSlot("2", true);
+    expect(probed?.signedIn).toBe(false);
+    router.recordModelUnavailable("2", "Carbon");
+    const afterUnavail = await router.probeSlot("2", false);
+    expect(afterUnavail?.signedIn).toBe(false);
   });
 });

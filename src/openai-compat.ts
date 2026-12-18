@@ -1,9 +1,15 @@
 import crypto from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { JobManager, JobSnapshot } from "./core/job-manager.js";
+import { applyAskPreset, isAskPreset, type AskPreset } from "./core/presets.js";
 import type { ExtensionDriver } from "./drivers/extension-driver.js";
+import type { RpcProgressEvent } from "./types.js";
 
-const MAX_BODY_BYTES = 4 * 1024 * 1024; // 4 MiB
+const MAX_BODY_BYTES = 20 * 1024 * 1024; // 20 MiB (supports multi-screenshot Base64 vision requests)
+const MAX_INLINE_IMAGES = 10;
 const BODY_READ_TIMEOUT_MS = 15_000;
 const STREAM_KEEPALIVE_MS = 10_000;
 const STREAM_CHUNK_CHARS = 1200;
@@ -13,6 +19,7 @@ export interface OpenAiModelSpec {
   model?: string;
   crossReview: boolean;
   briefMode?: boolean;
+  preset?: AskPreset;
   notebookIds?: string[];
   authUser?: string;
   defaultTimeoutMs: number;
@@ -63,11 +70,47 @@ export const STATIC_OPENAI_MODELS: readonly OpenAiModelSpec[] = [
     defaultTimeoutMs: 180_000,
     description: "Zero-tab Gemini image generation model (use with POST /v1/images/generations).",
   },
+  {
+    id: "gemini-preset:vision_audit",
+    model: "Neon",
+    crossReview: false,
+    preset: "vision_audit",
+    defaultTimeoutMs: 180_000,
+    description: "Fast single-pass Neon multimodal visual defect audit preset (supports Base64 image_url).",
+  },
+  {
+    id: "gemini-preset:security_audit",
+    model: undefined,
+    crossReview: true,
+    preset: "security_audit",
+    defaultTimeoutMs: 420_000,
+    description: "Dual-Model Carbon+Neon P0/P1 security & concurrency red-team audit preset.",
+  },
+  {
+    id: "gemini-preset:arch_decision",
+    model: undefined,
+    crossReview: true,
+    preset: "arch_decision",
+    defaultTimeoutMs: 420_000,
+    description: "Dual-Model Carbon+Neon executive verdict, tradeoff matrix & No-Gos architecture preset.",
+  },
 ];
 
 export function resolveOpenAiModelSpec(rawModel?: string): OpenAiModelSpec {
   const name = (rawModel || "gemini-fast").trim();
   const lower = name.toLowerCase();
+
+  if (lower.startsWith("gemini-preset:")) {
+    const presetName = lower.slice("gemini-preset:".length).trim();
+    if (isAskPreset(presetName)) {
+      const matched = STATIC_OPENAI_MODELS.find((m) => m.preset === presetName);
+      if (matched) return matched;
+    }
+    throw Object.assign(
+      new Error(`Unknown gemini preset "${presetName}". Supported: vision_audit, security_audit, arch_decision.`),
+      { statusCode: 400 },
+    );
+  }
 
   if (lower.startsWith("gemini-notebook:")) {
     let rest = name.slice("gemini-notebook:".length);
@@ -181,6 +224,87 @@ export function formatOpenAiMessagesToPrompt(messages: readonly OpenAiChatMessag
     sections.push(`[${label}]\n${turn.text}`);
   }
   return sections.join("\n\n");
+}
+
+export interface ExtractedInlineImage {
+  mimeType: string;
+  ext: string;
+  data: Buffer;
+}
+
+const DATA_IMAGE_URI_RE = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i;
+
+export function extractMultimodalPayload(messages: readonly OpenAiChatMessage[]): {
+  prompt: string;
+  images: ExtractedInlineImage[];
+} {
+  const prompt = formatOpenAiMessagesToPrompt(messages);
+  const images: ExtractedInlineImage[] = [];
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object" || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content) {
+      if (!part || typeof part !== "object") continue;
+      const rec = part as Record<string, unknown>;
+      if (rec.type !== "image_url" && rec.type !== "input_image") continue;
+      const rawUrl =
+        typeof rec.image_url === "string"
+          ? rec.image_url
+          : rec.image_url && typeof rec.image_url === "object" && typeof (rec.image_url as Record<string, unknown>).url === "string"
+            ? ((rec.image_url as Record<string, unknown>).url as string)
+            : typeof rec.url === "string"
+              ? rec.url
+              : "";
+      const trimmed = rawUrl.trim();
+      if (!trimmed) {
+        throw Object.assign(new Error("Empty `image_url` in multimodal message."), { statusCode: 400 });
+      }
+      if (/^file:/i.test(trimmed)) {
+        throw Object.assign(
+          new Error("Local `file://` URLs are rejected on the HTTP gateway for security. Encode images as `data:image/<type>;base64,...`."),
+          { statusCode: 400 },
+        );
+      }
+      if (/^https?:/i.test(trimmed)) {
+        throw Object.assign(
+          new Error("Remote `http(s)://` image URLs are rejected to prevent SSRF. Encode images as `data:image/<type>;base64,...`."),
+          { statusCode: 400 },
+        );
+      }
+      const match = trimmed.match(DATA_IMAGE_URI_RE);
+      if (!match) {
+        throw Object.assign(
+          new Error("Unsupported `image_url` format. Only `data:image/(png|jpeg|webp);base64,...` is allowed."),
+          { statusCode: 400 },
+        );
+      }
+      if (images.length >= MAX_INLINE_IMAGES) {
+        throw Object.assign(
+          new Error(`Too many inline images (max ${MAX_INLINE_IMAGES}).`),
+          { statusCode: 400 },
+        );
+      }
+      const subtype = match[1].toLowerCase();
+      const mimeType = subtype === "jpg" ? "image/jpeg" : `image/${subtype}`;
+      const ext = subtype === "jpeg" ? "jpg" : subtype;
+      const b64Clean = match[2].replace(/\s+/g, "");
+      const data = Buffer.from(b64Clean, "base64");
+      if (data.length === 0) {
+        throw Object.assign(new Error("Decoded base64 image payload is empty."), { statusCode: 400 });
+      }
+      images.push({ mimeType, ext, data });
+    }
+  }
+
+  return { prompt, images };
+}
+
+export function closeUnbalancedCodeFence(text: string): string {
+  const matches = text.match(/^```/gm);
+  if (matches && matches.length % 2 === 1) {
+    return `${text}\n\`\`\``;
+  }
+  return text;
 }
 
 function estimateTokens(text: string): number {
@@ -306,13 +430,13 @@ export function createOpenAiCompatHandler(
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
-      if (rawIds.length === 0 || rawIds.length > 10) {
-        sendOpenAiError(res, 400, "Query parameter 'ids' must contain 1 to 10 jobIds.", "invalid_request_error", "invalid_ids");
+      if (rawIds.length === 0 || rawIds.length > 32) {
+        sendOpenAiError(res, 400, "Query parameter 'ids' must contain 1 to 32 jobIds.", "invalid_request_error", "invalid_ids");
         return;
       }
       const rawTimeout = Number(urlObj.searchParams.get("timeoutMs") || "480000");
       const timeoutMs = Number.isFinite(rawTimeout)
-        ? Math.max(1_000, Math.min(900_000, Math.floor(rawTimeout)))
+        ? Math.max(1_000, Math.min(7_200_000, Math.floor(rawTimeout)))
         : 480_000;
       const rawMaxChars = urlObj.searchParams.get("maxResponseChars");
       const maxResponseChars =
@@ -558,21 +682,61 @@ export function createOpenAiCompatHandler(
     }
 
     const messages = Array.isArray(body.messages) ? (body.messages as OpenAiChatMessage[]) : [];
-    let prompt: string;
+    let rawPrompt: string;
+    let inlineImages: ExtractedInlineImage[];
     try {
-      prompt = formatOpenAiMessagesToPrompt(messages);
+      const extracted = extractMultimodalPayload(messages);
+      rawPrompt = extracted.prompt;
+      inlineImages = extracted.images;
     } catch (err) {
       const status = (err as { statusCode?: number })?.statusCode ?? 400;
       sendOpenAiError(res, status, err instanceof Error ? err.message : String(err));
       return;
     }
-    if (!prompt) {
-      sendOpenAiError(res, 400, "`messages` must contain at least one non-empty text message.");
+    if (!rawPrompt && inlineImages.length === 0) {
+      sendOpenAiError(res, 400, "`messages` must contain at least one non-empty text message or image.");
       return;
     }
 
-    const requestedModelName = typeof body.model === "string" && body.model.trim() ? body.model.trim() : "gemini-fast";
-    const spec = resolveOpenAiModelSpec(requestedModelName);
+    const explicitModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+    const requestedModelName = explicitModel ?? "gemini-fast";
+    let spec: OpenAiModelSpec;
+    try {
+      spec = resolveOpenAiModelSpec(requestedModelName);
+    } catch (err) {
+      const status = (err as { statusCode?: number })?.statusCode ?? 400;
+      sendOpenAiError(res, status, err instanceof Error ? err.message : String(err));
+      return;
+    }
+    let effectivePreset = spec.preset;
+    if (body.preset !== undefined) {
+      if (!isAskPreset(body.preset)) {
+        sendOpenAiError(res, 400, "Invalid `preset`. Supported: vision_audit, security_audit, arch_decision.");
+        return;
+      }
+      if (spec.preset && spec.preset !== body.preset) {
+        sendOpenAiError(
+          res,
+          400,
+          `Conflicting preset: model "${requestedModelName}" binds preset "${spec.preset}" and cannot be combined with preset "${body.preset}".`,
+        );
+        return;
+      }
+      effectivePreset = body.preset;
+      if (!explicitModel) {
+        const presetSpec = STATIC_OPENAI_MODELS.find((m) => m.preset === body.preset);
+        if (presetSpec) spec = presetSpec;
+      }
+    }
+    const presetApplied = applyAskPreset({
+      preset: effectivePreset,
+      prompt: rawPrompt || "Inspect the attached image(s).",
+      model: explicitModel ? spec.model : (spec.preset === effectivePreset ? spec.model : undefined),
+      crossReview: spec.preset === effectivePreset ? spec.crossReview : undefined,
+    });
+    const prompt = presetApplied.prompt;
+    const effectiveModel = presetApplied.model;
+    const effectiveCrossReview = effectivePreset ? (presetApplied.crossReview ?? spec.crossReview) : spec.crossReview;
     const stream = body.stream === true;
     const extraNotebooks = Array.isArray(body.notebook_ids)
       ? body.notebook_ids.filter((v): v is string => typeof v === "string" && v.trim().length > 0).slice(0, 5)
@@ -589,7 +753,7 @@ export function createOpenAiCompatHandler(
     const includeThoughts = body.include_thoughts === true;
     const timeoutMs =
       typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms)
-        ? Math.max(5_000, Math.min(900_000, Math.floor(body.timeout_ms)))
+        ? Math.max(5_000, Math.min(7_200_000, Math.floor(body.timeout_ms)))
         : spec.defaultTimeoutMs;
 
     if (typeof driver.getDiagnostics === "function" && driver.getDiagnostics().extensionConnected === false) {
@@ -625,6 +789,31 @@ export function createOpenAiCompatHandler(
     const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
     const created = Math.floor(Date.now() / 1000);
     let keepaliveTimer: NodeJS.Timeout | undefined;
+    let tempImageDir: string | null = null;
+    const tempImageFiles: string[] = [];
+    const cleanupTempImageFiles = async () => {
+      const dirToRemove = tempImageDir;
+      tempImageDir = null;
+      const toRemove = tempImageFiles.splice(0, tempImageFiles.length);
+      if (dirToRemove) {
+        await rm(dirToRemove, { recursive: true, force: true }).catch(() => {});
+      } else if (toRemove.length > 0) {
+        await Promise.allSettled(toRemove.map((f) => rm(f, { force: true })));
+      }
+    };
+    let streamedText = "";
+    let lastStageHeartbeat = "";
+
+    const writeChunk = (delta: Record<string, unknown>, reason: string | null = null) => {
+      const frame = {
+        id: completionId,
+        object: "chat.completion.chunk",
+        created,
+        model: requestedModelName,
+        choices: [{ index: 0, delta, finish_reason: reason }],
+      };
+      safeWriteSse(res, `data: ${JSON.stringify(frame)}\n\n`);
+    };
 
     if (stream && !res.writableEnded && !res.destroyed) {
       res.writeHead(200, {
@@ -633,17 +822,51 @@ export function createOpenAiCompatHandler(
         Connection: "keep-alive",
       });
       safeWriteSse(res, `: gemini-app-mcp accepted model=${spec.id}\n\n`);
+      writeChunk({ role: "assistant" });
       keepaliveTimer = setInterval(() => {
         safeWriteSse(res, `: keepalive\n\n`);
       }, STREAM_KEEPALIVE_MS);
     }
 
+    const onProgress: ((p: RpcProgressEvent) => void) | undefined = stream
+      ? (p) => {
+          if (clientClosed || res.destroyed || res.writableEnded) return;
+          if (!effectiveCrossReview && !spec.briefMode) {
+            if (typeof p.textDelta === "string" && p.textDelta.length > 0) {
+              streamedText += p.textDelta;
+              writeChunk({ content: p.textDelta });
+              return;
+            }
+            if (typeof p.text === "string" && p.text.length > streamedText.length && p.text.startsWith(streamedText)) {
+              const delta = p.text.slice(streamedText.length);
+              streamedText = p.text;
+              writeChunk({ content: delta });
+              return;
+            }
+          } else if (effectiveCrossReview && includeThoughts && p.stage && p.stage !== lastStageHeartbeat) {
+            lastStageHeartbeat = p.stage;
+            writeChunk({ reasoning_content: `[${p.stage}]\n` });
+          }
+        }
+      : undefined;
+
     try {
+      if (inlineImages.length > 0) {
+        tempImageDir = await mkdtemp(path.join(os.tmpdir(), "gask-mm-"));
+        for (const img of inlineImages) {
+          const tmpPath = path.join(tempImageDir, `${crypto.randomUUID()}.${img.ext}`);
+          await writeFile(tmpPath, img.data, { mode: 0o600, flag: "wx" });
+          tempImageFiles.push(tmpPath);
+        }
+      }
+
       const submitResult = await jobManager.submitAsk({
         prompt,
         feature: "default",
-        ...(spec.model ? { model: spec.model } : {}),
-        crossReview: spec.crossReview,
+        ...(tempImageFiles.length > 0 ? { files: [...tempImageFiles] } : {}),
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        crossReview: effectiveCrossReview,
+        ...(spec.briefMode ? { compactCrossReview: true } : {}),
         ...(notebookIds.length > 0 ? { notebookIds } : {}),
         ...(gemId ? { gemId } : {}),
         ...(authUser ? { authUser } : {}),
@@ -651,9 +874,10 @@ export function createOpenAiCompatHandler(
         includeThoughts,
         includeSources: false,
         maxResponseChars: 500_000,
-        skipAutoCache: true,
+        skipAutoCache: spec.briefMode && !saveToFile ? false : true,
         timeoutMs,
         wait: false,
+        ...(onProgress ? { onProgress } : {}),
       });
 
       let job = submitResult.job;
@@ -707,7 +931,7 @@ export function createOpenAiCompatHandler(
       const savedPath = job?.response?.savedFile?.path;
       const content =
         spec.briefMode && rawContent.length > maxBriefChars
-          ? `${rawContent.slice(0, maxBriefChars).trimEnd()}\n\n...[brief view: ${maxBriefChars}/${rawContent.length} chars${savedPath ? `; full report saved to ${savedPath}` : "; pass save_to_file for full report"}]`
+          ? `${closeUnbalancedCodeFence(rawContent.slice(0, maxBriefChars).trimEnd())}\n\n...[brief view: ${maxBriefChars}/${rawContent.length} chars${savedPath ? `; full report saved to ${savedPath}` : "; pass save_to_file for full report"}]`
           : rawContent;
       const hasUsableContent = content.trim().length > 0;
       if (!job || (job.status !== "completed" && !(job.status === "timed_out" && hasUsableContent))) {
@@ -730,20 +954,19 @@ export function createOpenAiCompatHandler(
       }
 
       const finishReason = job.status === "timed_out" ? "length" : "stop";
+      await cleanupTempImageFiles();
       if (stream) {
-        const writeChunk = (delta: Record<string, unknown>, reason: string | null = null) => {
-          const frame = {
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model: requestedModelName,
-            choices: [{ index: 0, delta, finish_reason: reason }],
-          };
-          safeWriteSse(res, `data: ${JSON.stringify(frame)}\n\n`);
-        };
-        writeChunk({ role: "assistant" });
-        for (let offset = 0; offset < content.length; offset += STREAM_CHUNK_CHARS) {
-          writeChunk({ content: content.slice(offset, offset + STREAM_CHUNK_CHARS) });
+        let remaining = "";
+        if (streamedText.length === 0) {
+          remaining = content;
+        } else if (content.startsWith(streamedText)) {
+          remaining = content.slice(streamedText.length);
+        } else if (content.trim() && content.trim() !== streamedText.trim()) {
+          // Streamed prefix diverged from authoritative final markdown; never slice mid-string by old length.
+          remaining = `\n\n${content}`;
+        }
+        for (let offset = 0; offset < remaining.length; offset += STREAM_CHUNK_CHARS) {
+          writeChunk({ content: remaining.slice(offset, offset + STREAM_CHUNK_CHARS) });
         }
         writeChunk({}, finishReason);
         safeWriteSse(res, "data: [DONE]\n\n");
@@ -777,8 +1000,10 @@ export function createOpenAiCompatHandler(
         gemini_meta: {
           jobId: job.jobId,
           transport: job.transport ?? "fast_rpc",
-          requestedModel: job.requestedModel ?? spec.model ?? "Carbon + Neon (Cross-Review)",
-          crossReview: spec.crossReview,
+          requestedModel: job.requestedModel ?? effectiveModel ?? "Carbon + Neon (Cross-Review)",
+          crossReview: effectiveCrossReview,
+          ...(effectivePreset ? { preset: effectivePreset } : {}),
+          ...(savedPath ? { savedFile: savedPath } : {}),
           durationMs: job.durationMs,
         },
       });
@@ -795,6 +1020,7 @@ export function createOpenAiCompatHandler(
     } finally {
       if (keepaliveTimer) clearInterval(keepaliveTimer);
       cancelActiveJob();
+      await cleanupTempImageFiles();
     }
   };
 }

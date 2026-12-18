@@ -79,6 +79,21 @@ export async function uploadFilesToComposer(
   if (filePaths.length === 0) return;
   const resolvedPaths = await validateUploadPaths(filePaths);
   const expectedNames = resolvedPaths.map((p) => path.basename(p).toLowerCase());
+  const previewSel = combinedSelector(SELECTORS.uploadPreview);
+  const preExistingTexts = await page
+    .locator(previewSel)
+    .allTextContents()
+    .catch(() => [] as string[]);
+  const preExistingCount = preExistingTexts.length;
+  const preNameCounts = new Map<string, number>();
+  for (const t of preExistingTexts) {
+    const low = t.toLowerCase();
+    for (const name of expectedNames) {
+      if (low.includes(name)) {
+        preNameCounts.set(name, (preNameCounts.get(name) ?? 0) + 1);
+      }
+    }
+  }
 
   const directInput = await findScopedFileInput(page);
   if (directInput) {
@@ -112,8 +127,7 @@ export async function uploadFilesToComposer(
     }
   }
 
-  // Confirm all requested attachment previews appear
-  const previewSel = combinedSelector(SELECTORS.uploadPreview);
+  // Confirm newly uploaded attachment previews appear beyond any pre-existing previews
   const previewDeadline = Date.now() + 10_000;
   let previewsConfirmed = false;
   while (Date.now() < previewDeadline) {
@@ -121,18 +135,24 @@ export async function uploadFilesToComposer(
       .locator(previewSel)
       .allTextContents()
       .catch(() => [] as string[]);
-    const joined = previewTexts.map((t) => t.toLowerCase()).join(" | ");
-    if (
-      previewTexts.length >= expectedNames.length &&
-      expectedNames.every((name) => joined.includes(name))
-    ) {
-      previewsConfirmed = true;
-      break;
-    }
-    // Also accept if preview count matches when Gemini truncates filenames or uses thumbnails
-    if (previewTexts.length >= expectedNames.length && previewTexts.length > 0) {
-      previewsConfirmed = true;
-      break;
+    const addedCount = previewTexts.length - preExistingCount;
+    if (addedCount >= expectedNames.length) {
+      const lowered = previewTexts.map((t) => t.trim().toLowerCase());
+      const reqCounts = new Map<string, number>();
+      for (const name of expectedNames) {
+        reqCounts.set(name, (reqCounts.get(name) ?? 0) + 1);
+      }
+      const allNamedPresent = [...reqCounts.entries()].every(([name, need]) => {
+        const stem = name.length > 8 ? name.slice(0, 8) : name;
+        const have = lowered.filter((t) => t.includes(name) || (stem.length >= 4 && t.includes(stem))).length;
+        return have >= (preNameCounts.get(name) ?? 0) + need;
+      });
+      const addedSlice = lowered.slice(preExistingCount);
+      const thumbnailOnly = addedSlice.length >= expectedNames.length && addedSlice.every((t) => t.length === 0);
+      if (allNamedPresent || thumbnailOnly) {
+        previewsConfirmed = true;
+        break;
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }

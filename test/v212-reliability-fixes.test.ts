@@ -1,3 +1,4 @@
+import { readWorkerSource } from "./worker-source.js";
 import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
@@ -63,8 +64,8 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
     }
   });
 
-  it("Fix 1: caps attachment upload concurrency at <=2, retries transient failures/20s timeouts once without sibling abort, and emits per-file upload progress", async () => {
-    const source = await fs.readFile("extension/background.js", "utf8");
+  it("Fix 1: runs attachment uploads concurrently without local cap, retries transient failures/20s timeouts once without sibling abort, and emits per-file upload progress", async () => {
+    const source = await readWorkerSource();
     const noListener = { addListener: () => {} };
     let inFlightUploads = 0;
     let peakInFlightUploads = 0;
@@ -211,7 +212,7 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
     )) as { text: string };
 
     expect(res.text).toBe("ALL_SIX_UPLOADED_ZERO_TAB");
-    expect(peakInFlightUploads).toBeLessThanOrEqual(2);
+    expect(peakInFlightUploads).toBeGreaterThanOrEqual(6);
     expect(redirectsSeen.every((r) => r === "manual")).toBe(true);
     expect(attemptsByFile.get("shot-0.png")).toBe(2);
     expect(attemptsByFile.get("shot-1.png")).toBe(2);
@@ -257,7 +258,7 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
   });
 
   it("Fix 2: excludes create_image from inner[45]=1 ACL lock and falls back 403 -> ?authuser=slot -> credentials:omit -> explicit status", async () => {
-    const source = await fs.readFile("extension/background.js", "utf8");
+    const source = await readWorkerSource();
     const noListener = { addListener: () => {} };
     const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
     let capturedInner: unknown[] = [];
@@ -423,7 +424,7 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
   });
 
   it("Fix 3: warms cold dynamicModelCache single-flight with Argon matching, decouples slot tab recycling, touches activity before DOM fallback, and ref-counts slotMutexes without split-brain", async () => {
-    const source = await fs.readFile("extension/background.js", "utf8");
+    const source = await readWorkerSource();
     const noListener = { addListener: () => {} };
     let otAq7bCalls = 0;
     const seenModelHeaders: string[] = [];
@@ -759,7 +760,7 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
   });
 
   it("Fix 4: tolerates removed ViewerRpcs.getUserStatus in multipart usage payloads, preserves USAGE_RETRY_MS negative cache on schema errors, and infers paid inner[49]=40 from otAQ7b", async () => {
-    const source = await fs.readFile("extension/background.js", "utf8");
+    const source = await readWorkerSource();
     const noListener = { addListener: () => {} };
     let usageHttpCalls = 0;
     let nowMs = 1_796_750_000_000;
@@ -964,7 +965,7 @@ describe("v2.12 reliability deep-audit regression suite (Fixes 1..6)", () => {
     expect(bridge.isClientConnected()).toBe(true);
 
     // 5b: Single-flight connectBridge(), zero-tab isolation from sessionAuthUser, stageUploadFiles error propagation, and safeWsSend orphan cleanup
-    const source = await fs.readFile("extension/background.js", "utf8");
+    const source = await readWorkerSource();
     const noListener = { addListener: () => {} };
     const createdSockets: MockWs[] = [];
     let throwOnResultSend = false;

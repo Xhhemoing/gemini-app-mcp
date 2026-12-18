@@ -173,6 +173,7 @@ it("keeps one authenticated bridge available after sequential MCP clients exit",
         }));
         const { tools } = await client.listTools();
         expect(tools.map((tool) => tool.name).sort()).toEqual([
+          "gemini_accounts",
           "gemini_ask",
           "gemini_get_conversation",
           "gemini_list_conversations",

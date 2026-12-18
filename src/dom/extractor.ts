@@ -94,10 +94,12 @@ export async function extractResponseByIndex(
           const m = cls.match(/language-([a-zA-Z0-9_+#.-]+)/);
           if (m) language = m[1].toLowerCase();
         }
+        language = language.replace(/[^a-z0-9_+#.-]+/g, "-").replace(/^-+|-+$/g, "");
         const code = (codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
         codeBlocks.push({ language, code });
 
         const pre = document.createElement("pre");
+        pre.setAttribute("data-gemini-extracted", "1");
         const codeTag = document.createElement("code");
         if (language) {
           codeTag.className = `language-${language}`;
@@ -107,15 +109,14 @@ export async function extractResponseByIndex(
         block.replaceWith(pre);
       }
 
-      if (customBlocks.length === 0) {
-        contentRoot.querySelectorAll("pre code").forEach((codeEl) => {
-          const cls = codeEl.getAttribute("class") || "";
-          const m = cls.match(/language-([a-zA-Z0-9_+#.-]+)/);
-          const language = m ? m[1].toLowerCase() : "";
-          const code = (codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
-          codeBlocks.push({ language, code });
-        });
-      }
+      contentRoot.querySelectorAll("pre code").forEach((codeEl) => {
+        if (codeEl.closest("pre[data-gemini-extracted='1']")) return;
+        const cls = codeEl.getAttribute("class") || "";
+        const m = cls.match(/language-([a-zA-Z0-9_+#.-]+)/);
+        const language = m ? m[1].toLowerCase() : "";
+        const code = (codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n$/, "");
+        codeBlocks.push({ language, code });
+      });
 
       const plainText = (contentRoot.innerText || contentRoot.textContent || "")
         .replace(/\n{3,}/g, "\n\n")
@@ -315,9 +316,10 @@ function resolveSubmittedTurnIndex(
   if (responseCount > prevResponseCount) {
     return responseCount - 1;
   }
-  // Only treat an in-place DOM update as belonging to this turn if no prior response existed
-  // or its HTML strictly grew beyond the pre-submit snapshot.
-  if (responseCount > 0 && lastHtmlLength > prevLastResponseHtmlLength) {
+  // Only allow in-place growth attribution when no prior response existed
+  // (first turn). In multi-turn chats, minor mutations on the previous turn
+  // (tooltips, citations, lazy images) must never be misattributed to the new turn.
+  if (prevResponseCount === 0 && responseCount > 0 && lastHtmlLength > prevLastResponseHtmlLength) {
     return responseCount - 1;
   }
   return null;

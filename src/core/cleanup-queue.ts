@@ -62,6 +62,29 @@ export function extractCanonicalConversationId(raw?: string | null): string | nu
   return normalizeConversationId(urlMatch?.[1] ?? trimmed);
 }
 
+export function extractAuthUserFromUrl(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.match(/^(?:https?:\/\/[^/]+)?\/?u\/(\d+)\//i)?.[1];
+}
+
+function resolveCleanupIdentity(
+  rawConversationId: string,
+  explicitAuthUser?: string,
+): { conversationId: string; authUser?: string; key: string } | null {
+  const conversationId = extractCanonicalConversationId(rawConversationId);
+  if (!conversationId) return null;
+  const urlSlot = extractAuthUserFromUrl(rawConversationId);
+  if (urlSlot !== undefined && explicitAuthUser !== undefined && urlSlot !== explicitAuthUser) {
+    throw new Error(
+      `Conflicting cleanup account slot: URL targets "/u/${urlSlot}/" but authUser="${explicitAuthUser}" was passed.`,
+    );
+  }
+  const authUser = explicitAuthUser ?? urlSlot;
+  return { conversationId, authUser, key: `${authUser ?? ""}:${conversationId}` };
+}
+
 export class CleanupQueue {
   private mutationTail = Promise.resolve();
 
@@ -122,9 +145,14 @@ export class CleanupQueue {
   }
 
   enqueue(target: CleanupTarget): Promise<CleanupRecord> {
-    const conversationId = extractCanonicalConversationId(target.conversationId);
-    if (!conversationId) return Promise.reject(new Error("Invalid cleanup conversation ID."));
-    const key = `${target.authUser ?? ""}:${conversationId}`;
+    let identity: { conversationId: string; authUser?: string; key: string } | null;
+    try {
+      identity = resolveCleanupIdentity(target.conversationId, target.authUser);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (!identity) return Promise.reject(new Error("Invalid cleanup conversation ID."));
+    const { conversationId, authUser, key } = identity;
     return this.serialize(async () => {
       const data = await this.loadData();
       const existing = data.records.find((record) => record.key === key);
@@ -150,7 +178,7 @@ export class CleanupQueue {
         return existing;
       }
       const now = Date.now();
-      const record = { ...target, conversationId, key, createdAt: now, attempts: 0, nextAttemptAt: now };
+      const record = { ...target, authUser, conversationId, key, createdAt: now, attempts: 0, nextAttemptAt: now };
       data.records.push(record);
       await this.saveData(data);
       return record;
@@ -165,11 +193,17 @@ export class CleanupQueue {
     return (await this.list()).filter((record) => !record.exhausted && record.nextAttemptAt <= now);
   }
 
-  markSucceeded(keys: string[]): Promise<void> {
+  markSucceeded(keys: string[], opts?: { expectedOwnerId?: string }): Promise<void> {
     const removed = new Set(keys);
     return this.serialize(async () => {
       const data = await this.loadData();
-      const remaining = data.records.filter((record) => !removed.has(record.key));
+      const remaining = data.records.filter((record) => {
+        if (!removed.has(record.key)) return true;
+        if (opts?.expectedOwnerId !== undefined && record.ownerId !== opts.expectedOwnerId) {
+          return true;
+        }
+        return false;
+      });
       if (remaining.length !== data.records.length) {
         data.records = remaining;
         await this.saveData(data);
@@ -206,9 +240,14 @@ export class CleanupQueue {
     reason: string;
     ownerId: string;
   }): Promise<InFlightCleanupRecord | null> {
-    const conversationId = extractCanonicalConversationId(target.conversationId);
-    if (!conversationId) return Promise.resolve(null);
-    const key = `${target.authUser ?? ""}:${conversationId}`;
+    let identity: { conversationId: string; authUser?: string; key: string } | null;
+    try {
+      identity = resolveCleanupIdentity(target.conversationId, target.authUser);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    if (!identity) return Promise.resolve(null);
+    const { conversationId, authUser, key } = identity;
     return this.serialize(async () => {
       const data = await this.loadData();
       const existing = data.inFlight.find((entry) => entry.key === key);
@@ -222,7 +261,7 @@ export class CleanupQueue {
       const record: InFlightCleanupRecord = {
         key,
         conversationId,
-        authUser: target.authUser,
+        authUser,
         reason: target.reason,
         ownerType: "job",
         ownerId: target.ownerId,
@@ -234,12 +273,18 @@ export class CleanupQueue {
     });
   }
 
-  untrackInFlight(keys: string[]): Promise<void> {
+  untrackInFlight(keys: string[], opts?: { expectedOwnerId?: string }): Promise<void> {
     if (keys.length === 0) return Promise.resolve();
     const removed = new Set(keys);
     return this.serialize(async () => {
       const data = await this.loadData();
-      const remaining = data.inFlight.filter((entry) => !removed.has(entry.key));
+      const remaining = data.inFlight.filter((entry) => {
+        if (!removed.has(entry.key)) return true;
+        if (opts?.expectedOwnerId !== undefined && entry.ownerId !== opts.expectedOwnerId) {
+          return true;
+        }
+        return false;
+      });
       if (remaining.length !== data.inFlight.length) {
         data.inFlight = remaining;
         await this.saveData(data);
@@ -312,9 +357,9 @@ export class CleanupQueue {
       const data = await this.loadData();
       let changed = false;
       for (const target of targets) {
-        const conversationId = extractCanonicalConversationId(target.conversationId);
-        if (!conversationId) continue;
-        const key = `${target.authUser ?? ""}:${conversationId}`;
+        const identity = resolveCleanupIdentity(target.conversationId, target.authUser);
+        if (!identity) continue;
+        const { conversationId, authUser, key } = identity;
         const existing = data.verify.find((entry) => entry.key === key);
         if (existing) {
           existing.deletedAt = now;
@@ -326,7 +371,7 @@ export class CleanupQueue {
           data.verify.push({
             key,
             conversationId,
-            authUser: target.authUser,
+            authUser,
             reason: target.reason,
             deletedAt: now,
             nextCheckAt: now + delayMs,

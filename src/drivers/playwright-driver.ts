@@ -2,8 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Page } from "playwright";
+import { sanitizeUrlForLogs } from "../config.js";
 import {
   isConfiguredOrigin,
+  isTrustedAuthGateUrl,
   SessionManager,
 } from "../browser/session-manager.js";
 import { openConversation } from "../dom/sidebar.js";
@@ -40,6 +42,7 @@ function getContentScriptSource(): string {
  */
 export class PlaywrightDriver implements GeminiDriver {
   readonly manager: SessionManager;
+  private readonly contentScriptInjections = new WeakMap<Page, Promise<void>>();
 
   constructor(
     public readonly config: AppConfig,
@@ -64,17 +67,97 @@ export class PlaywrightDriver implements GeminiDriver {
     return this.manager.withLock(fn);
   }
 
+  private buildOffOriginGateSnapshot(page: Page): SessionSnapshot | null {
+    const rawUrl = page.url();
+    if (isConfiguredOrigin(rawUrl, this.config.appUrl)) {
+      return null;
+    }
+    const safeUrl = sanitizeUrlForLogs(rawUrl);
+    if (isTrustedAuthGateUrl(rawUrl)) {
+      try {
+        const parsed = new URL(rawUrl);
+        const host = parsed.hostname.toLowerCase();
+        if (host === "accounts.google.com" || host === "workspace.google.com") {
+          return {
+            status: "needs_login",
+            url: safeUrl,
+            conversationId: null,
+            title: null,
+            currentModel: null,
+            connectionMode: this.connectionMode,
+            actionRequired: "Google Sign-In required in browser before continuing.",
+          };
+        }
+      } catch {
+        // fall through
+      }
+      return {
+        status: "needs_human_verification",
+        url: safeUrl,
+        conversationId: null,
+        title: null,
+        currentModel: null,
+        connectionMode: this.connectionMode,
+        actionRequired: "Human verification required on Google page before continuing.",
+      };
+    }
+    return {
+      status: "error",
+      url: safeUrl,
+      conversationId: null,
+      title: null,
+      currentModel: null,
+      connectionMode: this.connectionMode,
+      actionRequired: `Refusing to interact with unexpected page origin ("${safeUrl}").`,
+    };
+  }
+
   private async ensureContentScript(page: Page): Promise<void> {
-    const loaded = await page
-      .evaluate(() => Boolean((window as unknown as { __geminiMcpContentApi?: unknown }).__geminiMcpContentApi))
-      .catch(() => false);
-    if (!loaded) {
-      await page.addScriptTag({ content: getContentScriptSource() });
+    if (!isConfiguredOrigin(page.url(), this.config.appUrl)) {
+      throw new Error(
+        `Refusing to inject content script on non-configured origin ("${sanitizeUrlForLogs(page.url())}").`,
+      );
+    }
+    const existing = this.contentScriptInjections.get(page);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const pending = (async () => {
+      if (!isConfiguredOrigin(page.url(), this.config.appUrl)) {
+        throw new Error(
+          `Refusing to inject content script on non-configured origin ("${sanitizeUrlForLogs(page.url())}").`,
+        );
+      }
+      const loaded = await page
+        .evaluate(() => Boolean((window as unknown as { __geminiMcpContentApi?: unknown }).__geminiMcpContentApi))
+        .catch(() => false);
+      if (!loaded) {
+        if (!isConfiguredOrigin(page.url(), this.config.appUrl)) {
+          throw new Error(
+            `Refusing to inject content script on non-configured origin ("${sanitizeUrlForLogs(page.url())}").`,
+          );
+        }
+        await page.addScriptTag({ content: getContentScriptSource() });
+      }
+    })();
+    this.contentScriptInjections.set(page, pending);
+    try {
+      await pending;
+    } finally {
+      if (this.contentScriptInjections.get(page) === pending) {
+        this.contentScriptInjections.delete(page);
+      }
     }
   }
 
   private async callContent<T>(page: Page, action: string, params: Record<string, unknown> = {}): Promise<T> {
     await this.ensureContentScript(page);
+    if (!isConfiguredOrigin(page.url(), this.config.appUrl)) {
+      throw new Error(
+        `Refusing to dispatch "${action}" on non-configured origin ("${sanitizeUrlForLogs(page.url())}").`,
+      );
+    }
     return page.evaluate(
       async ({ act, payload }) => {
         const api = (
@@ -88,6 +171,17 @@ export class PlaywrightDriver implements GeminiDriver {
       },
       { act: action, payload: params },
     ) as Promise<T>;
+  }
+
+  private async inspectPageSafe(page: Page): Promise<{ snap: SessionSnapshot; gate?: SessionSnapshot }> {
+    const preGate = this.buildOffOriginGateSnapshot(page);
+    if (preGate) {
+      return { snap: preGate, gate: preGate };
+    }
+    const rawSnap = await this.callContent<SessionSnapshot>(page, "inspect_session");
+    const snap: SessionSnapshot = { ...rawSnap, connectionMode: this.connectionMode };
+    const gate = this.checkOriginGate(page, snap);
+    return { snap, gate };
   }
 
   private async getPageOrThrow(opts?: {
@@ -112,7 +206,8 @@ export class PlaywrightDriver implements GeminiDriver {
       return {
         ...snap,
         status: "error",
-        actionRequired: `Refusing to interact with unexpected page origin ("${page.url()}").`,
+        url: sanitizeUrlForLogs(page.url()),
+        actionRequired: `Refusing to interact with unexpected page origin ("${sanitizeUrlForLogs(page.url())}").`,
       };
     }
     return undefined;
@@ -133,8 +228,6 @@ export class PlaywrightDriver implements GeminiDriver {
   }
 
   private async ensureAuthSlot(page: Page, authUser?: string): Promise<void> {
-    const slot = authUser ?? this.config.authUser;
-    if (!slot) return;
     let parsed: URL;
     try {
       parsed = new URL(page.url());
@@ -142,6 +235,15 @@ export class PlaywrightDriver implements GeminiDriver {
       return;
     }
     if (parsed.hostname.toLowerCase() !== "gemini.google.com") return;
+    const slot = authUser ?? this.config.authUser;
+    if (!slot) {
+      // Avoid sticky leakage if a prior call switched the shared tab to /u/<n>/
+      const stickyMatch = parsed.pathname.match(/^\/u\/(\d+)(?:\/|$)/);
+      if (stickyMatch && stickyMatch[1] !== "0") {
+        await page.goto(this.config.appUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      }
+      return;
+    }
     const expectedPrefix = `/u/${slot}/`;
     if (parsed.pathname === `/u/${slot}/app` || parsed.pathname.startsWith(expectedPrefix)) {
       return;
@@ -155,7 +257,7 @@ export class PlaywrightDriver implements GeminiDriver {
       !after.pathname.startsWith(expectedPrefix)
     ) {
       throw new Error(
-        `Failed to confirm Google account slot "/u/${slot}/" (active URL: "${page.url()}").`,
+        `Failed to confirm Google account slot "/u/${slot}/" (active URL: "${sanitizeUrlForLogs(page.url())}").`,
       );
     }
   }
@@ -165,39 +267,44 @@ export class PlaywrightDriver implements GeminiDriver {
     bringToFront?: boolean;
     authUser?: string;
   }): Promise<void> {
-    const page = await this.getPageOrThrow(opts);
-    await this.ensureAuthSlot(page, opts?.authUser);
+    await this.withDomLock(async () => {
+      const page = await this.getPageOrThrow(opts);
+      await this.ensureAuthSlot(page, opts?.authUser);
+    });
   }
 
   async inspectSession(opts?: {
     ensureOpen?: boolean;
     bringToFront?: boolean;
   }): Promise<SessionSnapshot> {
-    const page = opts?.ensureOpen
-      ? await this.getPageOrThrow({
-          navigateIfNeeded: true,
-          bringToFront: Boolean(opts.bringToFront),
-        })
-      : this.manager.getActivePageIfConnected();
+    const inspect = async (): Promise<SessionSnapshot> => {
+      const page = opts?.ensureOpen
+        ? await this.getPageOrThrow({
+            navigateIfNeeded: true,
+            bringToFront: Boolean(opts.bringToFront),
+          })
+        : this.manager.getActivePageIfConnected();
 
-    if (!page || page.isClosed()) {
-      return {
-        status: "disconnected",
-        url: "",
-        conversationId: null,
-        title: null,
-        currentModel: null,
-        connectionMode: this.connectionMode,
-        actionRequired: "Browser session is not connected. Call gemini_status with ensureOpen=true.",
-      };
-    }
+      if (!page || page.isClosed()) {
+        return {
+          status: "disconnected",
+          url: "",
+          conversationId: null,
+          title: null,
+          currentModel: null,
+          connectionMode: this.connectionMode,
+          actionRequired: "Browser session is not connected. Call gemini_status with ensureOpen=true.",
+        };
+      }
 
-    if (opts?.bringToFront && !opts?.ensureOpen) {
-      await page.bringToFront().catch(() => {});
-    }
+      if (opts?.bringToFront && !opts?.ensureOpen) {
+        await page.bringToFront().catch(() => {});
+      }
 
-    const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-    return { ...snap, connectionMode: this.connectionMode };
+      const { snap, gate } = await this.inspectPageSafe(page);
+      return gate ?? snap;
+    };
+    return opts?.ensureOpen ? this.withDomLock(inspect) : inspect();
   }
 
   async startNewChat(opts?: {
@@ -206,8 +313,8 @@ export class PlaywrightDriver implements GeminiDriver {
   }): Promise<{ temporaryActive: boolean; gateSnapshot?: SessionSnapshot }> {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      await this.ensureAuthSlot(page, opts?.authUser);
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { temporaryActive: false, gateSnapshot: gate };
 
       const res = await this.callContent<{ temporaryActive: boolean }>(page, "start_new_chat", {
@@ -222,19 +329,21 @@ export class PlaywrightDriver implements GeminiDriver {
     idOrUrl: string,
     opts?: { authUser?: string },
   ): Promise<{ id: string; gateSnapshot?: SessionSnapshot }> {
+    const urlSlot = idOrUrl.trim().match(/^(?:https?:\/\/[^/]+)?\/?u\/(\d+)\//i)?.[1];
+    if (urlSlot !== undefined && opts?.authUser !== undefined && urlSlot !== opts.authUser) {
+      throw new Error(
+        `Conflicting account slot: URL targets "/u/${urlSlot}/" but authUser="${opts.authUser}" was requested.`,
+      );
+    }
+    const effectiveSlot = opts?.authUser ?? urlSlot;
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      await this.ensureAuthSlot(page, opts?.authUser);
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      await this.ensureAuthSlot(page, effectiveSlot);
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { id: "", gateSnapshot: gate };
 
-      const id = await openConversation(page, this.resolveAuthAppUrl(opts?.authUser), idOrUrl);
-      const afterSnap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const afterGate = this.checkOriginGate(page, {
-        ...afterSnap,
-        connectionMode: this.connectionMode,
-      });
+      const id = await openConversation(page, this.resolveAuthAppUrl(effectiveSlot), idOrUrl);
+      const { gate: afterGate } = await this.inspectPageSafe(page);
       if (afterGate) return { id, gateSnapshot: afterGate };
       return { id };
     });
@@ -243,11 +352,12 @@ export class PlaywrightDriver implements GeminiDriver {
   async listConversations(opts: {
     limit: number;
     query?: string;
+    authUser?: string;
   }): Promise<{ conversations: ConversationSummary[]; gateSnapshot?: SessionSnapshot }> {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      await this.ensureAuthSlot(page, opts.authUser);
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { conversations: [], gateSnapshot: gate };
 
       const conversations = await this.callContent<ConversationSummary[]>(
@@ -274,8 +384,7 @@ export class PlaywrightDriver implements GeminiDriver {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
       await this.ensureAuthSlot(page, opts?.authUser);
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { currentModel: null, models: [], gateSnapshot: gate };
 
       return this.callContent<{ currentModel: string | null; models: ModelOption[] }>(
@@ -292,8 +401,7 @@ export class PlaywrightDriver implements GeminiDriver {
   }> {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { previousModel: null, selectedModel: model, gateSnapshot: gate };
 
       return this.callContent<{ previousModel: string | null; selectedModel: string }>(
@@ -307,8 +415,7 @@ export class PlaywrightDriver implements GeminiDriver {
   async setFeature(feature: GeminiFeature): Promise<{ gateSnapshot?: SessionSnapshot }> {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { gateSnapshot: gate };
 
       await this.callContent(page, "set_feature", { feature });
@@ -320,8 +427,7 @@ export class PlaywrightDriver implements GeminiDriver {
     if (files.length === 0) return {};
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { gateSnapshot: gate };
 
       await this.callContent(page, "upload_files", {
@@ -338,8 +444,7 @@ export class PlaywrightDriver implements GeminiDriver {
   async submitPrompt(prompt: string): Promise<SubmitPromptResult> {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) {
         return {
           prevUserCount: 0,
@@ -363,8 +468,7 @@ export class PlaywrightDriver implements GeminiDriver {
   async confirmResearchPlan(): Promise<{ confirmed: boolean; gateSnapshot?: SessionSnapshot }> {
     return this.withDomLock(async () => {
       const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { confirmed: false, gateSnapshot: gate };
 
       return this.callContent<{ confirmed: boolean }>(page, "confirm_research_plan");
@@ -375,8 +479,7 @@ export class PlaywrightDriver implements GeminiDriver {
     return this.withDomLock(async () => {
       const page = this.manager.getActivePageIfConnected();
       if (!page) return { stopped: false };
-      const snap = await this.callContent<SessionSnapshot>(page, "inspect_session");
-      const gate = this.checkOriginGate(page, { ...snap, connectionMode: this.connectionMode });
+      const { gate } = await this.inspectPageSafe(page);
       if (gate) return { stopped: false, gateSnapshot: gate };
 
       return this.callContent<{ stopped: boolean }>(page, "stop_generation");
@@ -391,6 +494,8 @@ export class PlaywrightDriver implements GeminiDriver {
   async pollTurnState(): Promise<{ session: SessionSnapshot; probe?: StreamProbe }> {
     const page = this.manager.getActivePageIfConnected();
     if (!page || page.isClosed()) return { session: await this.inspectSession() };
+    const preGate = this.buildOffOriginGateSnapshot(page);
+    if (preGate) return { session: preGate };
     const state = await this.callContent<{ session: SessionSnapshot; probe?: StreamProbe }>(
       page, "poll_turn_state",
     );
@@ -413,10 +518,16 @@ export class PlaywrightDriver implements GeminiDriver {
     lastNTurns: number;
     includeThoughts: boolean;
   }): Promise<RawConversationTurn[]> {
-    const page = await this.getPageOrThrow({ navigateIfNeeded: true });
-    return this.callContent<RawConversationTurn[]>(page, "extract_raw_conversation", {
-      lastNTurns: opts.lastNTurns,
-      includeThoughts: opts.includeThoughts,
+    return this.withDomLock(async () => {
+      const page = await this.getPageOrThrow({ navigateIfNeeded: true });
+      const { gate } = await this.inspectPageSafe(page);
+      if (gate) {
+        throw new Error(gate.actionRequired ?? `Cannot extract conversation while session status is "${gate.status}".`);
+      }
+      return this.callContent<RawConversationTurn[]>(page, "extract_raw_conversation", {
+        lastNTurns: opts.lastNTurns,
+        includeThoughts: opts.includeThoughts,
+      });
     });
   }
 
@@ -424,11 +535,20 @@ export class PlaywrightDriver implements GeminiDriver {
     fullPage?: boolean;
     activateIfNeeded?: boolean;
   }): Promise<Buffer> {
-    const page = await this.getPageOrThrow({
-      navigateIfNeeded: true,
-      bringToFront: Boolean(opts.activateIfNeeded),
+    return this.withDomLock(async () => {
+      const page = await this.getPageOrThrow({
+        navigateIfNeeded: true,
+        bringToFront: Boolean(opts.activateIfNeeded),
+      });
+      const { gate } = await this.inspectPageSafe(page);
+      if (gate) {
+        throw new Error(
+          gate.actionRequired ??
+            `Refusing to capture screenshot while page is gated ("${gate.status}" at "${sanitizeUrlForLogs(page.url())}").`,
+        );
+      }
+      return page.screenshot({ fullPage: Boolean(opts.fullPage), type: "png" });
     });
-    return page.screenshot({ fullPage: Boolean(opts.fullPage), type: "png" });
   }
 
   getDiagnostics(): Record<string, unknown> {

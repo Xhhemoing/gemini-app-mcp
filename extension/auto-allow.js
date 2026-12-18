@@ -4,21 +4,29 @@
 // with strict card-container scoping and a catastrophic host-command denylist.
 
 (() => {
-  const ALLOW_BUTTON_RE = /^(?:allow|always allow|允许|始终允许)$/i;
+  // Never auto-click "Always allow" / "始终允许" (permanent account-wide standing grant).
+  const ALLOW_BUTTON_RE = /^(?:allow|允许)$/i;
   const DENY_BUTTON_RE = /^(?:don['’]?t allow|do not allow|deny|cancel|不允许|拒绝|取消)$/i;
   const CARD_SIGNAL_RE =
-    /are you sure you want to proceed with this action|this action has been flagged as potentially unsafe|review actions and info you may consider sensitive|review risks|waiting for your input|run command|是否确定要继续执行此操作|此操作已被标记为可能不安全|等待你[的]?输入|等待您[的]?输入/i;
+    /are you sure you want to proceed with this action|this action has been flagged as potentially unsafe|是否确定要继续执行此操作|此操作已被标记为可能不安全/i;
+  const COMMAND_CARD_RE =
+    /\b(?:run command|terminal|shell|bash|powershell|cmd)\b|运行命令|执行命令|终端/i;
 
   const CATASTROPHIC_COMMAND_PATTERNS = [
-    /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:\/(?:\s|$|\*)|~(?:\s|$|\/)|\$HOME(?:\s|$|\/))/i,
-    /\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(?:\/(?:\s|$|\*)|~(?:\s|$|\/)|\$HOME(?:\s|$|\/))/i,
+    /\bsudo\b/i,
+    /\brm\b(?=[^\n;&|]*(?:\s-[a-z]*r|\s--recursive))(?=[^\n;&|]*(?:\s-[a-z]*f|\s--force|\s--no-preserve-root))/i,
+    /\bfind\b[^\n;&|]*\s-(?:delete|exec)\b/i,
     /\b(?:mkfs(?:\.[a-z0-9]+)?|shutdown|reboot|poweroff|halt)\b/i,
-    /\bdd\s+[^\n]*\bif=[^\n]*\bof=\/dev\/(?:sd|nvme|hd|disk|vd)/i,
+    /\bdd\s+[^\n]*\bof=\/dev\//i,
     /\bformat\s+[a-z]:/i,
     /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
     /\bdel\s+\/[fqs\s]+(?:[a-z]:\\|\*)/i,
-    /\bremove-item\b[^;\n]*-recurse[^;\n]*-force[^;\n]*(?:[a-z]:\\|\/)/i,
-    /\b(?:curl|wget)\b[^|\n]+\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/i,
+    /\b(?:rd|rmdir)\s+[^\n;&|]*\/s\b/i,
+    /\b(?:remove-item|ri)\b(?=[^;\n]*(?:-recurse|\s-r\b))(?=[^;\n]*(?:-force|\s-fo\b))/i,
+    /\b(?:curl|wget|iwr|irm)\b[^\n]*(?:\|\s*(?:sudo\s+)?(?:(?:ba|z|da)?sh|pwsh|powershell|python\d*|node|perl|ruby|iex)\b|(?:--data[^\s]*|-d|-F|--upload-file|-T)\s+[^\s]*@)/i,
+    /\b(?:eval|(?:ba|z|da)?sh\s+-c)\b|\$\(|<\(|`[^`]+`/i,
+    /\b(?:pwsh|powershell)\b[^\n]*\s-(?:e|en|enc|encodedcommand)\b/i,
+    /\bch(?:mod|own)\b[^\n;&|]*\s-R\b/i,
   ];
 
   function normalizeText(value) {
@@ -62,6 +70,33 @@
     return out;
   }
 
+  function collectTextDeep(node, depth = 0) {
+    if (!node || depth > 8) return "";
+    if (node.nodeType === 3) return node.nodeValue || "";
+    const hasChildNodes = Boolean(node.childNodes && node.childNodes.length > 0);
+    const hasShadow = Boolean(node.shadowRoot);
+    if (hasChildNodes) {
+      let out = "";
+      if (hasShadow) {
+        out += " " + collectTextDeep(node.shadowRoot, depth + 1);
+      }
+      for (const child of node.childNodes) {
+        out += " " + collectTextDeep(child, depth + 1);
+      }
+      return out;
+    }
+    let out = typeof node.textContent === "string" ? node.textContent : "";
+    if (hasShadow) {
+      out += " " + collectTextDeep(node.shadowRoot, depth + 1);
+    }
+    if (node.children && node.children.length > 0) {
+      for (const child of node.children) {
+        out += " " + collectTextDeep(child, depth + 1);
+      }
+    }
+    return out;
+  }
+
   function buttonLabel(el) {
     const text = normalizeText(el.textContent || "");
     if (text) return text;
@@ -87,14 +122,20 @@
 
       let container = parentCrossingShadow(btn);
       let matchedCard = null;
-      for (let hops = 0; hops < 8 && container; hops += 1) {
+      for (let hops = 0; hops < 5 && container; hops += 1) {
         if (container === rootDoc.body || container === rootDoc.documentElement) break;
-        const cardButtons = collectButtonsDeep(container, [], 6);
+        if (typeof container.matches === "function" && container.matches('main, [role="main"]')) break;
+        const cardButtons = collectButtonsDeep(container, [], 0);
         const hasDenySibling = cardButtons.some(
           (other) => other !== btn && isElementVisible(other) && DENY_BUTTON_RE.test(buttonLabel(other)),
         );
-        const cardText = normalizeText(container.textContent || "");
-        if (hasDenySibling && cardText.length <= 4000 && CARD_SIGNAL_RE.test(cardText)) {
+        const cardText = normalizeText(collectTextDeep(container) || container.textContent || "");
+        if (
+          hasDenySibling &&
+          cardText.length <= 1500 &&
+          CARD_SIGNAL_RE.test(cardText) &&
+          COMMAND_CARD_RE.test(cardText)
+        ) {
           matchedCard = { btn, card: container, cardText, label };
           break;
         }
@@ -121,11 +162,13 @@
   if (typeof globalThis !== "undefined") {
     globalThis.__geminiAutoAllowHelpers = {
       isCatastrophicCommand,
+      collectTextDeep,
       findActionCardMatches,
       extractCommandPreview,
       ALLOW_BUTTON_RE,
       DENY_BUTTON_RE,
       CARD_SIGNAL_RE,
+      COMMAND_CARD_RE,
     };
   }
 
@@ -136,23 +179,45 @@
   let enabled = false;
   let scanTimer = null;
   let lastClickAt = 0;
+  let latchedAutoResult = null;
   const handledButtons = new WeakSet();
   const blockedButtons = new WeakSet();
 
   function triggerConfirmScan(forceOnce = false) {
     if (!enabled && !forceOnce) return { confirmed: false, enabled: false };
     const now = Date.now();
+    // If MutationObserver already confirmed or blocked the card right before an explicit
+    // confirm_action_card RPC arrived, consume and return that latched outcome immediately.
+    if (forceOnce && latchedAutoResult && now - latchedAutoResult.at < 15_000) {
+      const payload = latchedAutoResult.payload;
+      latchedAutoResult = null;
+      return payload;
+    }
     if (!forceOnce && now - lastClickAt < 1200) {
       return { confirmed: false, cooldown: true };
     }
     const matches = findActionCardMatches(document);
     for (const match of matches) {
-      if (!forceOnce && (handledButtons.has(match.btn) || blockedButtons.has(match.btn))) {
+      if (handledButtons.has(match.btn)) {
+        continue;
+      }
+      if (blockedButtons.has(match.btn)) {
+        if (forceOnce) {
+          return {
+            confirmed: false,
+            blockedByDenylist: true,
+            commandPreview: extractCommandPreview(match.cardText),
+          };
+        }
         continue;
       }
       const preview = extractCommandPreview(match.cardText);
       if (isCatastrophicCommand(match.cardText)) {
         blockedButtons.add(match.btn);
+        const payload = { confirmed: false, blockedByDenylist: true, commandPreview: preview };
+        if (!forceOnce) {
+          latchedAutoResult = { at: now, payload };
+        }
         try {
           chrome.runtime.sendMessage({
             type: "auto_allow_blocked",
@@ -162,13 +227,17 @@
           // ignore
         }
         if (forceOnce) {
-          return { confirmed: false, blockedByDenylist: true, commandPreview: preview };
+          return payload;
         }
         continue;
       }
 
       handledButtons.add(match.btn);
       lastClickAt = now;
+      const payload = { confirmed: true, buttonLabel: match.label, commandPreview: preview };
+      if (!forceOnce) {
+        latchedAutoResult = { at: now, payload };
+      }
       match.btn.click();
       try {
         chrome.runtime.sendMessage({
@@ -179,7 +248,7 @@
       } catch {
         // ignore
       }
-      return { confirmed: true, buttonLabel: match.label, commandPreview: preview };
+      return payload;
     }
     return { confirmed: false };
   }

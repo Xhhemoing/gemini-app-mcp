@@ -170,26 +170,39 @@ async function syncLoadedChromeExtensionDir() {
   }
   const seenTargets = new Set();
   for (const prof of profiles) {
+    const profileDir = path.join(chromeUserData, prof);
     for (const prefName of ["Secure Preferences", "Preferences"]) {
-      const prefPath = path.join(chromeUserData, prof, prefName);
+      const prefPath = path.join(profileDir, prefName);
       if (!fsSync.existsSync(prefPath)) continue;
       try {
         const parsed = JSON.parse(fsSync.readFileSync(prefPath, "utf8"));
         const settings = parsed?.extensions?.settings || {};
         for (const info of Object.values(settings)) {
           const extPath = typeof info?.path === "string" ? info.path : "";
-          if (!extPath || !fsSync.existsSync(extPath)) continue;
-          const isGeminiMcp =
-            /geminiapp|gemini-app-mcp/i.test(extPath) ||
-            /Gemini App MCP Bridge/i.test(String(info?.manifest?.name || ""));
+          if (!extPath) continue;
+          const resolvedTarget = path.isAbsolute(extPath)
+            ? path.resolve(extPath)
+            : path.resolve(profileDir, extPath);
+          const targetManifestPath = path.join(resolvedTarget, "manifest.json");
+          if (!fsSync.existsSync(targetManifestPath)) continue;
+          let manifestName = String(info?.manifest?.name || "");
+          if (!manifestName) {
+            try {
+              manifestName = String(JSON.parse(fsSync.readFileSync(targetManifestPath, "utf8"))?.name || "");
+            } catch {
+              manifestName = "";
+            }
+          }
+          const isGeminiMcp = /^Gemini App MCP Bridge$/i.test(manifestName.trim());
           if (!isGeminiMcp) continue;
-          const resolvedTarget = path.resolve(extPath);
           if (resolvedTarget.toLowerCase() === path.resolve(srcDir).toLowerCase()) continue;
           if (seenTargets.has(resolvedTarget.toLowerCase())) continue;
           seenTargets.add(resolvedTarget.toLowerCase());
           for (const entry of fsSync.readdirSync(srcDir, { withFileTypes: true })) {
-            if (!entry.isFile() || entry.name === "local-config.json") continue;
-            fsSync.copyFileSync(path.join(srcDir, entry.name), path.join(resolvedTarget, entry.name));
+            const srcEntry = path.join(srcDir, entry.name);
+            const dstEntry = path.join(resolvedTarget, entry.name);
+            if (entry.name === "local-config.json" && fsSync.existsSync(dstEntry)) continue;
+            fsSync.cpSync(srcEntry, dstEntry, { recursive: true, force: true });
           }
           synced.push(resolvedTarget);
         }

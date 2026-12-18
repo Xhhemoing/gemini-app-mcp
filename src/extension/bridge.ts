@@ -743,6 +743,14 @@ export class ExtensionBridgeServer {
       }
       this.activeSocket = null;
     }
+    for (const listener of [...this.connectedListeners]) {
+      try {
+        listener();
+      } catch {
+        // ignore
+      }
+    }
+    this.connectedListeners.clear();
     const { wss, httpServer } = this;
     const timeout = setTimeout(() => {
       httpServer?.closeAllConnections?.();

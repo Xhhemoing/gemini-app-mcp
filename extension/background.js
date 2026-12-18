@@ -18,15 +18,26 @@ const DEFAULT_SETTINGS = {
 function isActionCardText(text) {
   const clean = String(text || "").trim();
   if (!clean) return false;
-  if (/googleusercontent\.com\/action_card_content\//i.test(clean)) return true;
-  if (/this action has been flagged as potentially unsafe/i.test(clean)) return true;
+  const stripped = clean
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]+`/g, "")
+    .replace(/^\s*>.*$/gm, "")
+    .replace(
+      /["'“”](?:this action has been flagged as potentially unsafe|are you sure you want to proceed with this action\??|是否确定要继续执行此操作|此操作已被标记为可能不安全)["'“”]/gi,
+      "",
+    )
+    .trim();
+  if (!stripped) return false;
+  const tail = stripped.slice(-1200);
+  if (/googleusercontent\.com\/action_card_content\//i.test(tail)) return true;
+  if (/this action has been flagged as potentially unsafe/i.test(tail)) return true;
   if (
-    /are you sure you want to proceed with this action\?/i.test(clean) &&
-    /(?:don['’]?t allow|waiting for your input|run command|review risks|potentially unsafe)/i.test(clean)
+    /are you sure you want to proceed with this action\?/i.test(tail) &&
+    /(?:don['’]?t allow|waiting for your input|run command|review risks|potentially unsafe)/i.test(tail)
   ) {
     return true;
   }
-  return /(?:是否确定要继续执行此操作|此操作已被标记为可能不安全)/i.test(clean);
+  return /(?:是否确定要继续执行此操作|此操作已被标记为可能不安全)/i.test(tail);
 }
 
 function normalizeAuthUserPool(raw) {
@@ -244,12 +255,19 @@ function classifyOffOriginUrl(url) {
   return null;
 }
 
+let bundledLocalConfigChecked = false;
+let autoAllowWriteChain = Promise.resolve();
+
 async function loadBundledLocalConfig(forceOverwrite = false) {
+  if (!forceOverwrite && bundledLocalConfigChecked) {
+    return false;
+  }
   try {
     const existing = await chrome.storage.local.get(["token", "authUser", "autoAllowActionCards"]);
     const hasToken = typeof existing.token === "string" && existing.token.trim().length >= 32;
-    const hasAuthUser = typeof existing.authUser === "string" && existing.authUser.trim().length > 0;
+    const hasAuthUser = typeof existing.authUser === "string";
     const hasAutoAllow = typeof existing.autoAllowActionCards === "boolean";
+    bundledLocalConfigChecked = true;
     if (!forceOverwrite && hasToken && hasAuthUser && hasAutoAllow) {
       return false;
     }
@@ -4499,8 +4517,10 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
       isActionCardText(parsed.text) &&
       Date.now() + 15_000 < deadline
     ) {
+      const priorHistoricalRids = new Set();
       for (let allowRound = 0; allowRound < 3 && Date.now() + 10_000 < deadline; allowRound += 1) {
         if (jobController?.signal.aborted) break;
+        const preConfirmText = parsed.text;
         emitProgress?.({
           stage: "confirming_action_card",
           elapsedMs: Date.now() - startedAt,
@@ -4509,13 +4529,17 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
         const confirmRes = await confirmActionCardInBackgroundTab({
           conversationId: remyCid,
           authUser: String(authSlot),
+          signal: jobController?.signal,
         }).catch(() => ({ confirmed: false }));
         if (!confirmRes?.confirmed) break;
 
         let pollIter = 0;
+        let consecutiveErrors = 0;
+        let consecutiveIdleUnchanged = 0;
         while (Date.now() + 3_000 < deadline) {
           if (jobController?.signal.aborted) break;
           await abortableSleep(Math.min(pollIter < 4 ? 3_500 : 6_000, Math.max(1_000, deadline - Date.now())));
+          if (jobController?.signal.aborted) break;
           let conv = null;
           try {
             conv = await fastGetConversation({
@@ -4524,12 +4548,33 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
               includeThoughts: true,
               authUser: String(authSlot),
             });
+            consecutiveErrors = 0;
           } catch {
-            break;
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 3) break;
+            pollIter += 1;
+            continue;
+          }
+          emitProgress?.({
+            stage: "polling_after_action_card",
+            elapsedMs: Date.now() - startedAt,
+            cid: remyCid,
+          });
+          if (pollIter === 0 && Array.isArray(conv?.turns) && conv.turns.length > 1) {
+            for (let i = 0; i < conv.turns.length - 1; i += 1) {
+              const histRid = conv.turns[i]?.rid;
+              if (histRid && histRid !== parsed.rid) {
+                priorHistoricalRids.add(histRid);
+              }
+            }
           }
           const latestTurn = conv?.turns?.[conv.turns.length - 1];
+          if (latestTurn?.rid && priorHistoricalRids.has(latestTurn.rid)) {
+            pollIter += 1;
+            continue;
+          }
           const latestText = (latestTurn?.assistantMarkdown || "").trim();
-          if (latestText && !isActionCardText(latestText)) {
+          if (latestText) {
             parsed.text = latestText;
             if (latestTurn?.thoughts) parsed.thoughts = latestTurn.thoughts;
             if (latestTurn?.sources?.length) {
@@ -4538,9 +4583,13 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
             if (latestTurn?.canvas) parsed.canvas = latestTurn.canvas;
             if (latestTurn?.rid) parsed.rid = latestTurn.rid;
             if (latestTurn?.rcid) parsed.rcid = latestTurn.rcid;
-            if (!conv?.inProgress) break;
-          } else if (!conv?.inProgress) {
-            break;
+          }
+          if (!conv?.inProgress) {
+            if (latestText && latestText !== preConfirmText) break;
+            consecutiveIdleUnchanged += 1;
+            if (consecutiveIdleUnchanged >= 2) break;
+          } else {
+            consecutiveIdleUnchanged = 0;
           }
           pollIter += 1;
         }
@@ -4836,16 +4885,68 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
   }
 }
 
-async function confirmActionCardInBackgroundTab({ conversationId, authUser } = {}) {
+async function sleepWithSignal(ms, signal) {
+  if (!signal) {
+    await new Promise((r) => setTimeout(r, ms));
+    return;
+  }
+  if (signal.aborted) return;
+  await new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function trackTempConfirmTab(tabId, add) {
+  if (!Number.isInteger(tabId) || !chrome.storage?.session) return;
+  try {
+    const cur = await chrome.storage.session.get(["tempConfirmTabIds"]).catch(() => ({}));
+    const set = new Set(Array.isArray(cur.tempConfirmTabIds) ? cur.tempConfirmTabIds : []);
+    if (add) set.add(tabId);
+    else set.delete(tabId);
+    await chrome.storage.session.set({ tempConfirmTabIds: [...set] }).catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+async function reapOrphanTempConfirmTabs() {
+  if (!chrome.storage?.session || !chrome.tabs?.remove) return;
+  try {
+    const cur = await chrome.storage.session.get(["tempConfirmTabIds"]).catch(() => ({}));
+    const ids = Array.isArray(cur.tempConfirmTabIds)
+      ? cur.tempConfirmTabIds.filter((id) => Number.isInteger(id))
+      : [];
+    if (ids.length === 0) return;
+    await chrome.storage.session.set({ tempConfirmTabIds: [] }).catch(() => {});
+    for (const id of ids) {
+      await chrome.tabs.remove(id).catch(() => {});
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function confirmActionCardInBackgroundTab({ conversationId, authUser, signal } = {}) {
   const cid = normalizeConversationId(conversationId);
   if (!cid || typeof chrome === "undefined" || !chrome.tabs?.create) {
     return { confirmed: false, reason: "invalid_conversation_or_no_tabs_api" };
+  }
+  if (signal?.aborted) {
+    return { confirmed: false, reason: "aborted" };
   }
   const slot = authUser !== undefined && authUser !== null && String(authUser).trim() !== ""
     ? String(authUser).trim()
     : "0";
   const base = slot !== "0" ? `https://gemini.google.com/u/${slot}` : "https://gemini.google.com";
-  const targetUrl = `${base}/app/${cid}`;
+  const targetUrl = `${base}/app/${encodeURIComponent(cid)}`;
   let tempTabId = null;
   try {
     const created = await chrome.tabs.create({ url: targetUrl, active: false });
@@ -4853,9 +4954,13 @@ async function confirmActionCardInBackgroundTab({ conversationId, authUser } = {
     if (!Number.isInteger(tempTabId)) {
       return { confirmed: false, reason: "tab_create_failed" };
     }
+    await trackTempConfirmTab(tempTabId, true);
     const waitDeadline = Date.now() + 9_000;
-    while (Date.now() < waitDeadline) {
-      await new Promise((r) => setTimeout(r, 900));
+    while (Date.now() < waitDeadline && !signal?.aborted) {
+      await sleepWithSignal(900, signal);
+      if (signal?.aborted) {
+        return { confirmed: false, reason: "aborted" };
+      }
       let res = null;
       try {
         res = await chrome.tabs.sendMessage(tempTabId, { action: "confirm_action_card" });
@@ -4866,7 +4971,7 @@ async function confirmActionCardInBackgroundTab({ conversationId, authUser } = {
         return { confirmed: false, blockedByDenylist: true, commandPreview: res.commandPreview || "" };
       }
       if (res?.confirmed) {
-        await new Promise((r) => setTimeout(r, 1_800));
+        await sleepWithSignal(1_800, signal);
         return {
           confirmed: true,
           buttonLabel: res.buttonLabel || "Allow",
@@ -4874,12 +4979,13 @@ async function confirmActionCardInBackgroundTab({ conversationId, authUser } = {
         };
       }
     }
-    return { confirmed: false, reason: "card_not_found_timeout" };
+    return { confirmed: false, reason: signal?.aborted ? "aborted" : "card_not_found_timeout" };
   } catch (err) {
     return { confirmed: false, reason: err instanceof Error ? err.message : String(err) };
   } finally {
     if (Number.isInteger(tempTabId)) {
       await chrome.tabs.remove(tempTabId).catch(() => {});
+      await trackTempConfirmTab(tempTabId, false);
     }
   }
 }
@@ -5166,9 +5272,14 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null, rpcCo
     }
 
     case "confirm_action_card": {
+      const settings = await getSettings();
+      if (settings.autoAllowActionCards !== true) {
+        return { confirmed: false, reason: "auto_allow_disabled" };
+      }
       return await confirmActionCardInBackgroundTab({
         conversationId: params.conversationId,
         authUser: params.authUser,
+        signal: rpcController?.signal,
       });
     }
 
@@ -5251,6 +5362,7 @@ async function reconnectBridgeFresh() {
 
 function initExtensionAlarmsAndConnect() {
   chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+  void reapOrphanTempConfirmTabs();
   void ensureUsageScanAlarm();
   void connectBridge();
 }
@@ -5535,15 +5647,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
 
     if (message?.type === "auto_allow_clicked") {
-      const prev = await chrome.storage.local.get(["autoAllowCount"]).catch(() => ({}));
-      const nextCount = (Number(prev.autoAllowCount) || 0) + 1;
-      await chrome.storage.local
-        .set({
-          autoAllowCount: nextCount,
-          lastAutoAllowAt: Date.now(),
-          lastAutoAllowPreview: String(message.commandPreview || "").slice(0, 180),
+      autoAllowWriteChain = autoAllowWriteChain
+        .then(async () => {
+          const prev = await chrome.storage.local.get(["autoAllowCount"]).catch(() => ({}));
+          const nextCount = (Number(prev.autoAllowCount) || 0) + 1;
+          await chrome.storage.local
+            .set({
+              autoAllowCount: nextCount,
+              lastAutoAllowAt: Date.now(),
+              lastAutoAllowPreview: String(message.commandPreview || "").slice(0, 180),
+            })
+            .catch(() => {});
+          return nextCount;
         })
-        .catch(() => {});
+        .catch(() => 0);
+      const nextCount = await autoAllowWriteChain;
       sendResponse({ ok: true, autoAllowCount: nextCount });
       return;
     }

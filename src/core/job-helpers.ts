@@ -237,15 +237,26 @@ export async function sleepForPoll(ms: number, signal: AbortSignal): Promise<voi
 export function isActionCardConfirmationText(markdown: string): boolean {
   const text = (markdown || "").trim();
   if (!text) return false;
-  if (/googleusercontent\.com\/action_card_content\//i.test(text)) return true;
-  if (/this action has been flagged as potentially unsafe/i.test(text)) return true;
+  const stripped = text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]+`/g, "")
+    .replace(/^\s*>.*$/gm, "")
+    .replace(
+      /["'“”](?:this action has been flagged as potentially unsafe|are you sure you want to proceed with this action\??|是否确定要继续执行此操作|此操作已被标记为可能不安全)["'“”]/gi,
+      "",
+    )
+    .trim();
+  if (!stripped) return false;
+  const tail = stripped.slice(-1200);
+  if (/googleusercontent\.com\/action_card_content\//i.test(tail)) return true;
+  if (/this action has been flagged as potentially unsafe/i.test(tail)) return true;
   if (
-    /are you sure you want to proceed with this action\?/i.test(text) &&
-    /(?:don['’]?t allow|waiting for your input|run command|review risks|potentially unsafe)/i.test(text)
+    /are you sure you want to proceed with this action\?/i.test(tail) &&
+    /(?:don['’]?t allow|waiting for your input|run command|review risks|potentially unsafe)/i.test(tail)
   ) {
     return true;
   }
-  if (/(?:是否确定要继续执行此操作|此操作已被标记为可能不安全)/i.test(text)) return true;
+  if (/(?:是否确定要继续执行此操作|此操作已被标记为可能不安全)/i.test(tail)) return true;
   return false;
 }
 

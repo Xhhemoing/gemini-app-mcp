@@ -7,12 +7,27 @@ import { extractRichSourcesFromCandidate, extractRichGeneratedImagesFromCandidat
 
 const DEFAULT_SETTINGS = {
   enabled: true,
+  autoAllowActionCards: false,
   port: 17321,
   token: "",
   authUser: "",
   authUserPool: [],
   primarySlot: "",
 };
+
+function isActionCardText(text) {
+  const clean = String(text || "").trim();
+  if (!clean) return false;
+  if (/googleusercontent\.com\/action_card_content\//i.test(clean)) return true;
+  if (/this action has been flagged as potentially unsafe/i.test(clean)) return true;
+  if (
+    /are you sure you want to proceed with this action\?/i.test(clean) &&
+    /(?:don['’]?t allow|waiting for your input|run command|review risks|potentially unsafe)/i.test(clean)
+  ) {
+    return true;
+  }
+  return /(?:是否确定要继续执行此操作|此操作已被标记为可能不安全)/i.test(clean);
+}
 
 function normalizeAuthUserPool(raw) {
   const list = Array.isArray(raw)
@@ -231,10 +246,11 @@ function classifyOffOriginUrl(url) {
 
 async function loadBundledLocalConfig(forceOverwrite = false) {
   try {
-    const existing = await chrome.storage.local.get(["token", "authUser"]);
+    const existing = await chrome.storage.local.get(["token", "authUser", "autoAllowActionCards"]);
     const hasToken = typeof existing.token === "string" && existing.token.trim().length >= 32;
     const hasAuthUser = typeof existing.authUser === "string" && existing.authUser.trim().length > 0;
-    if (!forceOverwrite && hasToken && hasAuthUser) {
+    const hasAutoAllow = typeof existing.autoAllowActionCards === "boolean";
+    if (!forceOverwrite && hasToken && hasAuthUser && hasAutoAllow) {
       return false;
     }
     if (!chrome.runtime?.getURL) return false;
@@ -243,9 +259,16 @@ async function loadBundledLocalConfig(forceOverwrite = false) {
     const data = await resp.json();
     if (!data || typeof data !== "object") return false;
     if (!forceOverwrite && hasToken) {
+      const patch = {};
       const bundledAuthUser = typeof data.authUser === "string" ? data.authUser.trim() : "";
-      if (bundledAuthUser && /^\d+$/.test(bundledAuthUser)) {
-        await chrome.storage.local.set({ authUser: bundledAuthUser });
+      if (!hasAuthUser && bundledAuthUser && /^\d+$/.test(bundledAuthUser)) {
+        patch.authUser = bundledAuthUser;
+      }
+      if (!hasAutoAllow && typeof data.autoAllowActionCards === "boolean") {
+        patch.autoAllowActionCards = data.autoAllowActionCards;
+      }
+      if (Object.keys(patch).length > 0) {
+        await chrome.storage.local.set(patch);
         return true;
       }
       return false;
@@ -258,6 +281,9 @@ async function loadBundledLocalConfig(forceOverwrite = false) {
     const next = {
       enabled: true,
       token: data.token.trim(),
+      ...(typeof data.autoAllowActionCards === "boolean"
+        ? { autoAllowActionCards: data.autoAllowActionCards }
+        : {}),
       ...(Number.isInteger(data.port) && data.port >= 1024 && data.port <= 65535
         ? { port: data.port }
         : {}),
@@ -276,6 +302,7 @@ async function getSettings() {
   await loadBundledLocalConfig(false);
   const stored = await chrome.storage.local.get([
     "enabled",
+    "autoAllowActionCards",
     "port",
     "token",
     "authUser",
@@ -285,6 +312,10 @@ async function getSettings() {
   const rawPrimary = typeof stored.primarySlot === "string" ? stored.primarySlot.trim() : "";
   return {
     enabled: stored.enabled !== undefined ? Boolean(stored.enabled) : DEFAULT_SETTINGS.enabled,
+    autoAllowActionCards:
+      stored.autoAllowActionCards !== undefined
+        ? Boolean(stored.autoAllowActionCards)
+        : DEFAULT_SETTINGS.autoAllowActionCards,
     port: Number.isInteger(stored.port) && stored.port > 0 ? stored.port : DEFAULT_SETTINGS.port,
     token: typeof stored.token === "string" ? stored.token.trim() : "",
     authUser: typeof stored.authUser === "string" ? stored.authUser.trim() : "",
@@ -4459,6 +4490,64 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
       }
     }
 
+    // Auto-confirm Action Confirmation Cards ("potentially unsafe" / "Run Command" [Allow])
+    // when the user explicitly enabled `autoAllowActionCards` in extension settings.
+    const autoAllowEnabled = (await getSettings()).autoAllowActionCards === true;
+    if (
+      autoAllowEnabled &&
+      remyCid &&
+      isActionCardText(parsed.text) &&
+      Date.now() + 15_000 < deadline
+    ) {
+      for (let allowRound = 0; allowRound < 3 && Date.now() + 10_000 < deadline; allowRound += 1) {
+        if (jobController?.signal.aborted) break;
+        emitProgress?.({
+          stage: "confirming_action_card",
+          elapsedMs: Date.now() - startedAt,
+          cid: remyCid,
+        });
+        const confirmRes = await confirmActionCardInBackgroundTab({
+          conversationId: remyCid,
+          authUser: String(authSlot),
+        }).catch(() => ({ confirmed: false }));
+        if (!confirmRes?.confirmed) break;
+
+        let pollIter = 0;
+        while (Date.now() + 3_000 < deadline) {
+          if (jobController?.signal.aborted) break;
+          await abortableSleep(Math.min(pollIter < 4 ? 3_500 : 6_000, Math.max(1_000, deadline - Date.now())));
+          let conv = null;
+          try {
+            conv = await fastGetConversation({
+              conversationId: remyCid,
+              lastNTurns: 3,
+              includeThoughts: true,
+              authUser: String(authSlot),
+            });
+          } catch {
+            break;
+          }
+          const latestTurn = conv?.turns?.[conv.turns.length - 1];
+          const latestText = (latestTurn?.assistantMarkdown || "").trim();
+          if (latestText && !isActionCardText(latestText)) {
+            parsed.text = latestText;
+            if (latestTurn?.thoughts) parsed.thoughts = latestTurn.thoughts;
+            if (latestTurn?.sources?.length) {
+              parsed.sources = mergeUniqueSources(parsed.sources, latestTurn.sources);
+            }
+            if (latestTurn?.canvas) parsed.canvas = latestTurn.canvas;
+            if (latestTurn?.rid) parsed.rid = latestTurn.rid;
+            if (latestTurn?.rcid) parsed.rcid = latestTurn.rcid;
+            if (!conv?.inProgress) break;
+          } else if (!conv?.inProgress) {
+            break;
+          }
+          pollIter += 1;
+        }
+        if (!isActionCardText(parsed.text)) break;
+      }
+    }
+
     // Deep Research Plan Confirmation Flow (100% Zero-Tab!)
     let drConfirmedOrExecuting = isConfirmingPlan;
     if (feature === "deep_research" && !isConfirmingPlan && parsed.researchPlan) {
@@ -4747,6 +4836,54 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
   }
 }
 
+async function confirmActionCardInBackgroundTab({ conversationId, authUser } = {}) {
+  const cid = normalizeConversationId(conversationId);
+  if (!cid || typeof chrome === "undefined" || !chrome.tabs?.create) {
+    return { confirmed: false, reason: "invalid_conversation_or_no_tabs_api" };
+  }
+  const slot = authUser !== undefined && authUser !== null && String(authUser).trim() !== ""
+    ? String(authUser).trim()
+    : "0";
+  const base = slot !== "0" ? `https://gemini.google.com/u/${slot}` : "https://gemini.google.com";
+  const targetUrl = `${base}/app/${cid}`;
+  let tempTabId = null;
+  try {
+    const created = await chrome.tabs.create({ url: targetUrl, active: false });
+    tempTabId = created?.id ?? null;
+    if (!Number.isInteger(tempTabId)) {
+      return { confirmed: false, reason: "tab_create_failed" };
+    }
+    const waitDeadline = Date.now() + 9_000;
+    while (Date.now() < waitDeadline) {
+      await new Promise((r) => setTimeout(r, 900));
+      let res = null;
+      try {
+        res = await chrome.tabs.sendMessage(tempTabId, { action: "confirm_action_card" });
+      } catch {
+        continue;
+      }
+      if (res?.blockedByDenylist) {
+        return { confirmed: false, blockedByDenylist: true, commandPreview: res.commandPreview || "" };
+      }
+      if (res?.confirmed) {
+        await new Promise((r) => setTimeout(r, 1_800));
+        return {
+          confirmed: true,
+          buttonLabel: res.buttonLabel || "Allow",
+          commandPreview: res.commandPreview || "",
+        };
+      }
+    }
+    return { confirmed: false, reason: "card_not_found_timeout" };
+  } catch (err) {
+    return { confirmed: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (Number.isInteger(tempTabId)) {
+      await chrome.tabs.remove(tempTabId).catch(() => {});
+    }
+  }
+}
+
 async function handleRpcMethod(method, params, emitProgress = null, rpcController = null) {
   const skipIdleTouch =
     method === "close_managed_tab" ||
@@ -5026,6 +5163,13 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null, rpcCo
         return { gateSnapshot: res.__offOriginGate };
       }
       return res;
+    }
+
+    case "confirm_action_card": {
+      return await confirmActionCardInBackgroundTab({
+        conversationId: params.conversationId,
+        authUser: params.authUser,
+      });
     }
 
     case "reload_extension": {
@@ -5358,12 +5502,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           ? String(message.authUser).trim()
           : undefined;
       const usageMonitor = await buildUsageMonitorView(requestedSlot);
+      const autoMeta = await chrome.storage.local
+        .get(["autoAllowCount", "lastAutoAllowPreview", "lastAutoAllowAt"])
+        .catch(() => ({}));
       sendResponse({
         connected: socketAuthenticated,
         status: lastStatusSummary,
         error: lastConnectionError,
         settings: {
           enabled: settings.enabled,
+          autoAllowActionCards: settings.autoAllowActionCards,
           port: settings.port,
           hasToken: settings.token.length > 0,
           tokenPreview: settings.token ? `${settings.token.slice(0, 6)}...` : "",
@@ -5371,9 +5519,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           authUserPool: settings.authUserPool,
           primarySlot: settings.primarySlot,
         },
+        autoAllowCount: Number(autoMeta.autoAllowCount) || 0,
+        lastAutoAllowPreview: typeof autoMeta.lastAutoAllowPreview === "string" ? autoMeta.lastAutoAllowPreview : "",
         managedTab: tab ? { id: tab.id, url: tab.url || "", title: tab.title || "" } : null,
         usageMonitor,
       });
+      return;
+    }
+
+    if (message?.type === "popup_set_auto_allow") {
+      const enabledFlag = Boolean(message.enabled);
+      await chrome.storage.local.set({ autoAllowActionCards: enabledFlag });
+      sendResponse({ ok: true, autoAllowActionCards: enabledFlag });
+      return;
+    }
+
+    if (message?.type === "auto_allow_clicked") {
+      const prev = await chrome.storage.local.get(["autoAllowCount"]).catch(() => ({}));
+      const nextCount = (Number(prev.autoAllowCount) || 0) + 1;
+      await chrome.storage.local
+        .set({
+          autoAllowCount: nextCount,
+          lastAutoAllowAt: Date.now(),
+          lastAutoAllowPreview: String(message.commandPreview || "").slice(0, 180),
+        })
+        .catch(() => {});
+      sendResponse({ ok: true, autoAllowCount: nextCount });
+      return;
+    }
+
+    if (message?.type === "auto_allow_blocked") {
+      sendResponse({ ok: true, blocked: true });
       return;
     }
 
@@ -5429,6 +5605,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "popup_save_settings") {
       const next = {
         enabled: Boolean(message.enabled),
+        ...(message.autoAllowActionCards !== undefined
+          ? { autoAllowActionCards: Boolean(message.autoAllowActionCards) }
+          : {}),
         port: Number.parseInt(String(message.port), 10) || DEFAULT_SETTINGS.port,
         authUser: typeof message.authUser === "string" ? message.authUser.trim() : "",
         ...(message.authUserPool !== undefined

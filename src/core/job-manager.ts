@@ -31,6 +31,7 @@ import {
   errorMessage,
   extractCodeBlocksFromMarkdown,
   extractOrphanMarkers,
+  isActionCardConfirmationText,
   isCarbonModelName,
   isGatedSession,
   isLikelyAsyncKickoffPreamble,
@@ -2009,7 +2010,7 @@ export class JobManager {
           });
           this.untrackJobWal(job);
         }
-        const hasActionCard = /googleusercontent\.com\/action_card_content\//i.test(markdown);
+        const hasActionCard = isActionCardConfirmationText(markdown);
         const suspiciousShort =
           !hasActionCard &&
           !res.partial &&

@@ -1,6 +1,8 @@
 const statusPill = document.getElementById("status-pill");
 const langBtn = document.getElementById("lang-btn");
 const enabledEl = document.getElementById("enabled");
+const autoAllowEl = document.getElementById("auto-allow");
+const autoAllowCountEl = document.getElementById("auto-allow-count");
 const portEl = document.getElementById("port");
 const authUserEl = document.getElementById("auth-user");
 const authUserPoolEl = document.getElementById("auth-user-pool");
@@ -901,6 +903,13 @@ async function refresh() {
   }
 
   enabledEl.checked = Boolean(state.settings.enabled);
+  if (autoAllowEl) {
+    autoAllowEl.checked = Boolean(state.settings.autoAllowActionCards);
+  }
+  if (autoAllowCountEl) {
+    const cnt = Number(state.autoAllowCount) || 0;
+    autoAllowCountEl.textContent = cnt > 0 ? dict.autoAllowBadge(cnt) : "";
+  }
   portEl.value = String(state.settings.port || 17321);
   authUserEl.value = state.settings.authUser || "";
   if (authUserPoolEl) {
@@ -983,6 +992,7 @@ document.getElementById("save-btn").addEventListener("click", async () => {
       const res = await chrome.runtime.sendMessage({
         type: "popup_save_settings",
         enabled: enabledEl.checked,
+        autoAllowActionCards: Boolean(autoAllowEl?.checked),
         port,
         authUser,
         authUserPool,
@@ -1040,6 +1050,19 @@ document.getElementById("reset-btn").addEventListener("click", async () => {
     feedbackEl.textContent = err instanceof Error ? err.message : String(err);
   }
 });
+
+if (autoAllowEl) {
+  autoAllowEl.addEventListener("change", async () => {
+    try {
+      await chrome.runtime.sendMessage({
+        type: "popup_set_auto_allow",
+        enabled: autoAllowEl.checked,
+      });
+    } catch {
+      // ignore
+    }
+  });
+}
 
 // Keep live pace & reset countdown fresh if popup stays open
 setInterval(() => {

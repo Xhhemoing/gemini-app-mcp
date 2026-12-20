@@ -2617,6 +2617,16 @@ async function uploadFastAttachment(
   if (!file || !file.name) {
     throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment payload.");
   }
+  if (
+    typeof file.uploadPath === "string" &&
+    /^\/contrib_service\/[A-Za-z0-9_./-]{6,200}$/.test(file.uploadPath)
+  ) {
+    return {
+      uploadPath: file.uploadPath,
+      name: file.name,
+      mimeType: file.mimeType || "application/octet-stream",
+    };
+  }
   const hasBlobId = typeof file.blobId === "string" && file.blobId.length > 0;
   const hasBase64 = typeof file.base64 === "string" && file.base64.length > 0;
   if (!hasBlobId && !hasBase64) {

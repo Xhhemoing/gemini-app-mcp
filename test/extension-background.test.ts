@@ -2382,3 +2382,37 @@ it("fetches large attachments via local blobId endpoint, uploads in 1 MiB resuma
     `upload, finalize@${3 * chunk1M + 512 * 1024}:${chunk1M}`,
   ]);
 });
+
+it("short-circuits uploadFastAttachment with zero network calls when uploadPath is already pre-uploaded", async () => {
+  const source = await readWorkerSource();
+  const noListener = { addListener: () => {} };
+  const fetchMock = vi.fn(async () => {
+    throw new Error("fetch must not be called for pre-uploaded uploadPath");
+  });
+  const context = vm.createContext({
+    URL,
+    URLSearchParams,
+    AbortController,
+    fetch: fetchMock,
+    setTimeout,
+    clearTimeout,
+    chrome: {
+      runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: { local: { get: async () => ({ enabled: false }), set: async () => {} }, session: { get: async () => ({}), set: async () => {} }, onChanged: noListener },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+      tabs: { onUpdated: noListener, onRemoved: noListener, create: vi.fn(), query: async () => [] },
+    },
+  });
+  vm.runInContext(source, context);
+  const res = (await vm.runInContext(
+    `uploadFastAttachment(0, { name: "ep01.mp4", mimeType: "video/mp4", bytes: 50000000, uploadPath: "/contrib_service/ttl_1d/preuploaded_abc123" })`,
+    context,
+  )) as { uploadPath: string; name: string; mimeType: string };
+  expect(res).toEqual({
+    uploadPath: "/contrib_service/ttl_1d/preuploaded_abc123",
+    name: "ep01.mp4",
+    mimeType: "video/mp4",
+  });
+  expect(fetchMock).not.toHaveBeenCalled();
+});

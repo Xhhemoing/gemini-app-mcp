@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { DIRECT_UPLOAD_THRESHOLD_BYTES, directUploadAttachment } from "../core/direct-upload.js";
 import { AsyncMutex } from "../core/primitives.js";
 import { resolveModelQueryCandidates } from "../dom/models.js";
 import { normalizeConversationTarget } from "../dom/sidebar.js";
@@ -639,10 +640,82 @@ export class ExtensionDriver implements GeminiDriver {
       (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
     const timeoutMs =
       opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 420_000 : 180_000);
-    const totalUploadBytes = (opts.files ?? []).reduce((sum, f) => sum + f.bytes, 0);
+    const startedAt = Date.now();
+    const stagedBlobIds: string[] = [];
+    let serializedFiles: Array<Record<string, unknown>> | undefined;
+    let remainingExtensionUploadBytes = 0;
+    if (opts.files && opts.files.length > 0) {
+      const results = new Array<Record<string, unknown>>(opts.files.length);
+      let nextIdx = 0;
+      const workerCount = Math.min(2, opts.files.length);
+      const runFileWorker = async () => {
+        while (nextIdx < opts.files!.length) {
+          const idx = nextIdx++;
+          const f = opts.files![idx];
+          if (f.bytes > DIRECT_UPLOAD_THRESHOLD_BYTES && f.path) {
+            try {
+              const direct = await directUploadAttachment(f, {
+                timeoutMs: Math.min(300_000, Math.max(60_000, timeoutMs)),
+                onProgress: () => opts.onProgress?.({ stage: "uploading", elapsedMs: Date.now() - startedAt }),
+              });
+              const mibPerSec =
+                direct.elapsedMs > 0 ? (f.bytes / (1024 * 1024) / (direct.elapsedMs / 1000)).toFixed(2) : "0.00";
+              this.logger.info("Uploaded attachment directly over TCP", {
+                name: f.name,
+                bytes: f.bytes,
+                elapsedMs: direct.elapsedMs,
+                mibPerSec,
+              });
+              results[idx] = {
+                name: f.name,
+                mimeType: f.mimeType,
+                bytes: f.bytes,
+                uploadPath: direct.uploadPath,
+              };
+              continue;
+            } catch (err) {
+              this.logger.warn("Direct TCP upload failed; falling back to extension upload", {
+                name: f.name,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+          remainingExtensionUploadBytes += f.bytes;
+          if (!f.base64) {
+            const blobId = this.bridge.stageUploadFile({
+              filePath: f.path,
+              bytes: f.bytes,
+              mimeType: f.mimeType,
+              name: f.name,
+            });
+            stagedBlobIds.push(blobId);
+            results[idx] = {
+              name: f.name,
+              mimeType: f.mimeType,
+              bytes: f.bytes,
+              blobId,
+            };
+          } else {
+            results[idx] = {
+              name: f.name,
+              mimeType: f.mimeType,
+              bytes: f.bytes,
+              base64: f.base64,
+            };
+          }
+        }
+      };
+      try {
+        await Promise.all(Array.from({ length: workerCount }, () => runFileWorker()));
+      } catch (err) {
+        if (stagedBlobIds.length > 0) this.bridge.releaseUploadBlobs(stagedBlobIds);
+        throw err;
+      }
+      serializedFiles = results;
+    }
     const uploadSlackMs =
-      totalUploadBytes > 4 * 1024 * 1024
-        ? Math.min(360_000, Math.ceil(totalUploadBytes / (128 * 1024)) * 1_000)
+      remainingExtensionUploadBytes > 4 * 1024 * 1024
+        ? Math.min(360_000, Math.ceil(remainingExtensionUploadBytes / (128 * 1024)) * 1_000)
         : 0;
     const effectiveTimeoutMs = Math.min(900_000, timeoutMs + uploadSlackMs);
     // Respect caller's exact timeoutMs (+ bridge slack & large-upload slack) so uploads never starve generation.
@@ -655,33 +728,6 @@ export class ExtensionDriver implements GeminiDriver {
           : timeoutMs > 600_000
             ? Math.min(300_000, Math.max(150_000, timeoutMs + 10_000))
             : Math.min(150_000, Math.max(100_000, timeoutMs + 10_000));
-    const stagedBlobIds: string[] = [];
-    const serializedFiles =
-      opts.files && opts.files.length > 0
-        ? opts.files.map((f) => {
-            if (!f.base64) {
-              const blobId = this.bridge.stageUploadFile({
-                filePath: f.path,
-                bytes: f.bytes,
-                mimeType: f.mimeType,
-                name: f.name,
-              });
-              stagedBlobIds.push(blobId);
-              return {
-                name: f.name,
-                mimeType: f.mimeType,
-                bytes: f.bytes,
-                blobId,
-              };
-            }
-            return {
-              name: f.name,
-              mimeType: f.mimeType,
-              bytes: f.bytes,
-              base64: f.base64,
-            };
-          })
-        : undefined;
     try {
       return await this.bridge.callRpc<FastGenerateResult>(
         "fast_generate",

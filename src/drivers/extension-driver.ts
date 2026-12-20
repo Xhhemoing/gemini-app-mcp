@@ -433,6 +433,13 @@ export class ExtensionDriver implements GeminiDriver {
 
   async uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }> {
     if (files.length === 0) return {};
+    for (const f of files) {
+      if (!f.base64) {
+        throw new Error(
+          `Large file "${f.name}" (${f.bytes} bytes) requires fast_rpc binary transfer and cannot use DOM upload_files fallback.`,
+        );
+      }
+    }
     return this.withDomLock(async () => {
       const res = await this.callSlotRpc<{ gateSnapshot?: SessionSnapshot }>(
         "upload_files",
@@ -632,8 +639,14 @@ export class ExtensionDriver implements GeminiDriver {
       (typeof opts.model === "string" && /carbon|argon|^auto$|^gemini-auto$/i.test(opts.model.trim()));
     const timeoutMs =
       opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 420_000 : 180_000);
-    // Respect caller's exact timeoutMs (+ small bridge slack) instead of inflating to 360s.
-    const hardTimeoutMs = timeoutMs + 15_000;
+    const totalUploadBytes = (opts.files ?? []).reduce((sum, f) => sum + f.bytes, 0);
+    const uploadSlackMs =
+      totalUploadBytes > 4 * 1024 * 1024
+        ? Math.min(360_000, Math.ceil(totalUploadBytes / (128 * 1024)) * 1_000)
+        : 0;
+    const effectiveTimeoutMs = Math.min(900_000, timeoutMs + uploadSlackMs);
+    // Respect caller's exact timeoutMs (+ bridge slack & large-upload slack) so uploads never starve generation.
+    const hardTimeoutMs = effectiveTimeoutMs + 15_000;
     const idleTimeoutMs =
       feature === "deep_research"
         ? Math.min(240_000, Math.max(120_000, timeoutMs + 10_000))
@@ -642,42 +655,66 @@ export class ExtensionDriver implements GeminiDriver {
           : timeoutMs > 600_000
             ? Math.min(300_000, Math.max(150_000, timeoutMs + 10_000))
             : Math.min(150_000, Math.max(100_000, timeoutMs + 10_000));
-    return this.bridge.callRpc<FastGenerateResult>(
-      "fast_generate",
-      {
-        ...(opts.jobId ? { jobId: opts.jobId } : {}),
-        prompt: opts.prompt,
-        ...(feature !== "default" ? { feature } : {}),
-        ...(opts.researchPlanAction ? { researchPlanAction: opts.researchPlanAction } : {}),
-        ...(opts.confirmResearchPlan ? { confirmResearchPlan: true } : {}),
-        model: opts.model,
-        ...(opts.gemId ? { gemId: opts.gemId } : {}),
-        ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
-        temporary: opts.temporary !== false,
-        ...(opts.deferTemporaryDelete ? { deferTemporaryDelete: true } : {}),
-        ...(opts.fetchImages ? { fetchImages: true } : {}),
-        ...(opts.files && opts.files.length > 0
-          ? {
-              files: opts.files.map((f) => ({
+    const stagedBlobIds: string[] = [];
+    const serializedFiles =
+      opts.files && opts.files.length > 0
+        ? opts.files.map((f) => {
+            if (!f.base64) {
+              const blobId = this.bridge.stageUploadFile({
+                filePath: f.path,
+                bytes: f.bytes,
+                mimeType: f.mimeType,
+                name: f.name,
+              });
+              stagedBlobIds.push(blobId);
+              return {
                 name: f.name,
                 mimeType: f.mimeType,
                 bytes: f.bytes,
-                base64: f.base64,
-              })),
+                blobId,
+              };
             }
-          : {}),
-        ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
-        ...(opts.responseId ? { responseId: opts.responseId } : {}),
-        ...(opts.choiceId ? { choiceId: opts.choiceId } : {}),
-        authUser: opts.authUser ?? this.config.authUser,
-        timeoutMs,
-      },
-      idleTimeoutMs,
-      {
-        onProgress: opts.onProgress,
-        hardTimeoutMs,
-      },
-    );
+            return {
+              name: f.name,
+              mimeType: f.mimeType,
+              bytes: f.bytes,
+              base64: f.base64,
+            };
+          })
+        : undefined;
+    try {
+      return await this.bridge.callRpc<FastGenerateResult>(
+        "fast_generate",
+        {
+          ...(opts.jobId ? { jobId: opts.jobId } : {}),
+          prompt: opts.prompt,
+          ...(feature !== "default" ? { feature } : {}),
+          ...(opts.researchPlanAction ? { researchPlanAction: opts.researchPlanAction } : {}),
+          ...(opts.confirmResearchPlan ? { confirmResearchPlan: true } : {}),
+          model: opts.model,
+          ...(opts.gemId ? { gemId: opts.gemId } : {}),
+          ...(opts.notebookIds && opts.notebookIds.length > 0 ? { notebookIds: opts.notebookIds } : {}),
+          temporary: opts.temporary !== false,
+          ...(opts.deferTemporaryDelete ? { deferTemporaryDelete: true } : {}),
+          ...(opts.fetchImages ? { fetchImages: true } : {}),
+          ...(serializedFiles ? { files: serializedFiles } : {}),
+          ...(opts.conversationId ? { conversationId: opts.conversationId } : {}),
+          ...(opts.responseId ? { responseId: opts.responseId } : {}),
+          ...(opts.choiceId ? { choiceId: opts.choiceId } : {}),
+          authUser: opts.authUser ?? this.config.authUser,
+          timeoutMs: effectiveTimeoutMs,
+        },
+        idleTimeoutMs,
+        {
+          onProgress: opts.onProgress,
+          hardTimeoutMs,
+        },
+      );
+    } finally {
+      if (stagedBlobIds.length > 0) {
+        this.bridge.releaseUploadBlobs(stagedBlobIds);
+      }
+    }
   }
 
   async fastGetConversation(opts: {

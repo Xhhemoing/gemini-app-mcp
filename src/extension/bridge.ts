@@ -1,5 +1,7 @@
 import { loadOrCreateBridgeToken } from "./bridge-config.js";
 import crypto from "node:crypto";
+import { createReadStream } from "node:fs";
+import fs from "node:fs/promises";
 import http from "node:http";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import type { Logger } from "../logger.js";
@@ -7,6 +9,8 @@ import type { Logger } from "../logger.js";
 import type { RpcProgressEvent } from "../types.js";
 
 const BRIDGE_PATH = "/gemini-mcp";
+const UPLOAD_BLOB_PATH_RE = /^\/v1\/upload-blob\/([a-f0-9]{48})$/;
+const STAGED_UPLOAD_TTL_MS = 10 * 60_000;
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MAX_UNAUTH_SOCKETS = 4;
 const AUTH_TIMEOUT_MS = 5_000;
@@ -23,6 +27,14 @@ export interface BridgeConfig {
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   authTimeoutMs?: number;
+}
+
+interface StagedUploadEntry {
+  filePath: string;
+  bytes: number;
+  mimeType: string;
+  name: string;
+  expiresAt: number;
 }
 
 interface PendingRpc {
@@ -67,6 +79,7 @@ export class ExtensionBridgeServer {
     (prefs: { primarySlot?: string | null; authUserPool?: string[] }) => void
   >();
   private readonly pendingRpcs = new Map<string, PendingRpc>();
+  private readonly stagedUploads = new Map<string, StagedUploadEntry>();
   private started = false;
   private startPromise: Promise<void> | null = null;
   private stopRequested = false;
@@ -160,6 +173,105 @@ export class ExtensionBridgeServer {
     }
   }
 
+  stageUploadFile(entry: Omit<StagedUploadEntry, "expiresAt">): string {
+    const now = Date.now();
+    for (const [id, existing] of this.stagedUploads.entries()) {
+      if (existing.expiresAt <= now) {
+        this.stagedUploads.delete(id);
+      }
+    }
+    const blobId = crypto.randomBytes(24).toString("hex");
+    this.stagedUploads.set(blobId, {
+      ...entry,
+      expiresAt: now + STAGED_UPLOAD_TTL_MS,
+    });
+    return blobId;
+  }
+
+  releaseUploadBlobs(blobIds: readonly string[]): void {
+    for (const id of blobIds) {
+      this.stagedUploads.delete(id);
+    }
+  }
+
+  private isAllowedExtensionOrigin(origin: string | undefined): boolean {
+    if (!origin) return false;
+    if (this.config.allowedTestOrigin && origin === this.config.allowedTestOrigin) {
+      return true;
+    }
+    if (this.config.extensionId) {
+      return origin === `chrome-extension://${this.config.extensionId}`;
+    }
+    return /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+  }
+
+  private async handleUploadBlobRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    blobId: string,
+  ): Promise<void> {
+    const origin = req.headers.origin;
+    if (!this.hasLocalHost(req) || (origin !== undefined && !this.isAllowedExtensionOrigin(origin))) {
+      res.writeHead(403).end();
+      return;
+    }
+    if (origin !== undefined) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Authorization");
+    }
+    if (req.method === "OPTIONS") {
+      res.writeHead(204).end();
+      return;
+    }
+    if (req.method !== "GET") {
+      res.writeHead(405, { Allow: "GET, OPTIONS" }).end();
+      return;
+    }
+    if (!timingSafeHexEqual(req.headers.authorization || "", `Bearer ${this.secretToken}`)) {
+      res.writeHead(401).end();
+      return;
+    }
+    const entry = this.stagedUploads.get(blobId);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      if (entry) this.stagedUploads.delete(blobId);
+      res.writeHead(404).end();
+      return;
+    }
+    let stat;
+    try {
+      stat = await fs.lstat(entry.filePath);
+    } catch {
+      res.writeHead(404).end();
+      return;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(stat.size),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    });
+    const stream = createReadStream(entry.filePath);
+    const cleanup = () => {
+      if (!stream.destroyed) stream.destroy();
+    };
+    res.once("close", cleanup);
+    stream.once("error", () => {
+      cleanup();
+      if (!res.headersSent) {
+        res.writeHead(500).end();
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  }
+
   async start(handleMcp?: http.RequestListener): Promise<void> {
     if (this.started) return;
     if (this.startPromise) return this.startPromise;
@@ -182,6 +294,14 @@ export class ExtensionBridgeServer {
 
     const httpServer = http.createServer((req, res) => {
       const urlPath = (req.url || "").split("?")[0];
+      const blobMatch = UPLOAD_BLOB_PATH_RE.exec(urlPath);
+      if (blobMatch) {
+        void this.handleUploadBlobRequest(req, res, blobMatch[1]).catch(() => {
+          if (!res.headersSent) res.writeHead(500).end();
+          else if (!res.writableEnded) res.destroy();
+        });
+        return;
+      }
       const isMcp = req.url === "/mcp";
       const isOpenAiModels = urlPath === "/v1/models";
       const isOpenAiChat = urlPath === "/v1/chat/completions";
@@ -289,16 +409,7 @@ export class ExtensionBridgeServer {
     }
 
     // 3. Strict Origin header check (prevents CSWSH from arbitrary websites)
-    const origin = req.headers.origin;
-    if (!origin) return false;
-
-    if (this.config.allowedTestOrigin && origin === this.config.allowedTestOrigin) {
-      return true;
-    }
-    if (this.config.extensionId) {
-      return origin === `chrome-extension://${this.config.extensionId}`;
-    }
-    return /^chrome-extension:\/\/[a-p]{32}$/.test(origin);
+    return this.isAllowedExtensionOrigin(req.headers.origin);
   }
 
   private hasLocalHost(req: http.IncomingMessage): boolean {
@@ -735,6 +846,7 @@ export class ExtensionBridgeServer {
       }
     }
     this.unauthSockets.clear();
+    this.stagedUploads.clear();
     if (this.activeSocket) {
       try {
         this.activeSocket.close(1001, "Server shutting down");

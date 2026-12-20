@@ -430,12 +430,15 @@ export class PlaywrightDriver implements GeminiDriver {
       const { gate } = await this.inspectPageSafe(page);
       if (gate) return { gateSnapshot: gate };
 
-      await this.callContent(page, "upload_files", {
-        files: files.map((f) => ({
+      const encodedFiles = await Promise.all(
+        files.map(async (f) => ({
           name: f.name,
           mimeType: f.mimeType,
-          base64: f.base64,
+          base64: f.base64 || (await fs.promises.readFile(f.path)).toString("base64"),
         })),
+      );
+      await this.callContent(page, "upload_files", {
+        files: encodedFiles,
       });
       return {};
     });

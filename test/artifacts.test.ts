@@ -3,6 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  INLINE_BASE64_THRESHOLD_BYTES,
+  MAX_SINGLE_UPLOAD_BYTES,
   detectImageFormatFromBytes,
   prepareUploadFiles,
   saveGeneratedImages,
@@ -304,5 +306,32 @@ describe("artifacts & session store safety", () => {
     await fs.writeFile(oddFile, Buffer.from([0xfe, 0xff, 0x00, 0x41, 0x00]));
     const uploaded = await prepareUploadFiles([oddFile]);
     expect(uploaded).toHaveLength(1);
+  });
+
+  it("skips inline base64 for files >4 MiB, keeps base64 for <=4 MiB, and rejects >100 MiB", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-large-upload-test-"));
+    dirs.push(root);
+
+    const smallFile = path.join(root, "small.txt");
+    await fs.writeFile(smallFile, "hello small", "utf8");
+    const smallPrepared = await prepareUploadFiles([smallFile]);
+    expect(smallPrepared[0].bytes).toBe(11);
+    expect(Buffer.from(smallPrepared[0].base64, "base64").toString("utf8")).toBe("hello small");
+
+    const largeFile = path.join(root, "video.mp4");
+    const largeHandle = await fs.open(largeFile, "w");
+    await largeHandle.truncate(INLINE_BASE64_THRESHOLD_BYTES + 1024);
+    await largeHandle.close();
+    const largePrepared = await prepareUploadFiles([largeFile]);
+    expect(largePrepared[0].bytes).toBe(INLINE_BASE64_THRESHOLD_BYTES + 1024);
+    expect(largePrepared[0].base64).toBe("");
+    expect(largePrepared[0].path).toBe(largeFile);
+    expect(largePrepared[0].mimeType).toBe("video/mp4");
+
+    const oversizedFile = path.join(root, "too-big.mp4");
+    const overHandle = await fs.open(oversizedFile, "w");
+    await overHandle.truncate(MAX_SINGLE_UPLOAD_BYTES + 1);
+    await overHandle.close();
+    await expect(prepareUploadFiles([oversizedFile])).rejects.toThrow(/exceeds .* byte limit/i);
   });
 });

@@ -9,8 +9,9 @@ import type {
   SavedImageArtifact,
 } from "../types.js";
 
-export const MAX_SINGLE_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MiB (fits safely inside 16 MiB base64 WS frame)
-export const MAX_TOTAL_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MiB total (~13.3 MiB base64)
+export const MAX_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB (aligned with Gemini Web via local HTTP binary transfer + resumable upload)
+export const MAX_TOTAL_UPLOAD_BYTES = 200 * 1024 * 1024; // 200 MiB total combined limit
+export const INLINE_BASE64_THRESHOLD_BYTES = 4 * 1024 * 1024; // <= 4 MiB stays inline base64; larger files stream via bridge HTTP blob endpoint
 export const MAX_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const MAX_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB total
 
@@ -467,8 +468,24 @@ export async function prepareUploadFiles(
         `Combined upload size (${totalBytes} bytes) exceeds ${MAX_TOTAL_UPLOAD_BYTES} byte limit.`,
       );
     }
-    const buf = await fs.readFile(abs);
-    const decodedForScan = decodeTextForSecretScan(buf);
+    const isLargeFile = stat.size > INLINE_BASE64_THRESHOLD_BYTES;
+    let scanBuf: Buffer;
+    let base64 = "";
+    if (isLargeFile) {
+      const fh = await fs.open(abs, "r");
+      try {
+        const probeLen = Math.min(64 * 1024, stat.size);
+        scanBuf = Buffer.alloc(probeLen);
+        const { bytesRead } = await fh.read(scanBuf, 0, probeLen, 0);
+        scanBuf = scanBuf.subarray(0, bytesRead);
+      } finally {
+        await fh.close();
+      }
+    } else {
+      scanBuf = await fs.readFile(abs);
+      base64 = scanBuf.toString("base64");
+    }
+    const decodedForScan = decodeTextForSecretScan(scanBuf);
     if (decodedForScan !== null && PACK_SECRET_CONTENT_RE.test(decodedForScan)) {
       throw new Error(
         `Blocked sensitive file upload "${rawName}" (plaintext private key or API secret detected in file content).`,
@@ -485,8 +502,8 @@ export async function prepareUploadFiles(
       name: safeUploadName,
       path: abs,
       mimeType: uploadAsPlainTxt ? "text/plain" : guessMimeType(abs),
-      bytes: buf.byteLength,
-      base64: buf.toString("base64"),
+      bytes: stat.size,
+      base64,
     });
   }
 

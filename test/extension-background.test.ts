@@ -2246,3 +2246,139 @@ it("parseStreamGenerateFrames detects wrb.fr row[5] BardErrorInfo 1095 throttle,
   expect(parsedAuth.authError).toBe(true);
   expect(parsedAuth.throttleError).toBe(false);
 });
+
+it("fetches large attachments via local blobId endpoint, uploads in 1 MiB resumable chunks with retry query, and scales timeout above 20s", async () => {
+  const source = await readWorkerSource();
+  const noListener = { addListener: () => {} };
+  const blobId = "a".repeat(48);
+  const chunk1M = 1024 * 1024;
+  const totalBytes = 4 * chunk1M + 512 * 1024; // 4.5 MiB -> 5 resumable chunks (4 x 1 MiB + 512 KiB)
+  const rawBytes = new Uint8Array(totalBytes);
+  rawBytes[0] = 0x66;
+  const uploadSessionUrl = "https://content-push.googleapis.com/upload/?upload_id=session-xyz";
+  const commands: Array<{ url: string; cmd?: string; offset?: string; size?: number; auth?: string }> = [];
+  let failSecondChunkOnce = true;
+
+  const makeHeaders = (map: Record<string, string>) => ({
+    get: (k: string) => map[k.toLowerCase()] ?? null,
+    keys: () => Object.keys(map)[Symbol.iterator](),
+  });
+
+  const fetchMock = vi.fn(async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: unknown }) => {
+    const cmd = init?.headers?.["X-Goog-Upload-Command"];
+    const offset = init?.headers?.["X-Goog-Upload-Offset"];
+    const bodySize = init?.body instanceof Blob ? init.body.size : undefined;
+    commands.push({ url, cmd, offset, size: bodySize, auth: init?.headers?.Authorization });
+
+    if (url === `http://127.0.0.1:17329/v1/upload-blob/${blobId}`) {
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => rawBytes.buffer.slice(0),
+      };
+    }
+    if (url === "https://content-push.googleapis.com/upload/" && cmd === "start") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({
+          "x-goog-upload-url": uploadSessionUrl,
+          "x-goog-upload-chunk-granularity": String(256 * 1024),
+        }),
+        text: async () => "",
+      };
+    }
+    if (url === uploadSessionUrl && cmd === "upload" && offset === String(chunk1M) && failSecondChunkOnce) {
+      failSecondChunkOnce = false;
+      return { ok: false, status: 503, type: "basic", headers: makeHeaders({}), text: async () => "" };
+    }
+    if (url === uploadSessionUrl && cmd === "query") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({ "x-goog-upload-size-received": String(chunk1M + 512 * 1024) }),
+        text: async () => "",
+      };
+    }
+    if (url === uploadSessionUrl && cmd === "upload") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({ "x-goog-upload-status": "active" }),
+        text: async () => "",
+      };
+    }
+    if (url === uploadSessionUrl && cmd === "upload, finalize") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({ "x-goog-upload-status": "final" }),
+        text: async () => "/contrib_service/ttl_1d/large-video-123",
+      };
+    }
+    throw new Error(`Unexpected fetch URL: ${url} (cmd=${cmd}, offset=${offset})`);
+  });
+  const context = vm.createContext({
+    URL,
+    URLSearchParams,
+    AbortController,
+    Blob,
+    FormData,
+    Uint8Array,
+    crypto: { randomUUID: () => "11111111-2222-3333-4444-555555555555" },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: fetchMock,
+    chrome: {
+      runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: {
+        local: { get: async () => ({ token: "secret-token-value-1234567890", port: 17329, enabled: false }), set: async () => {} },
+        session: { get: async () => ({}), set: async () => {} },
+        onChanged: noListener,
+      },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+      tabs: { onUpdated: noListener, onRemoved: noListener, create: vi.fn(), query: async () => [] },
+    },
+  });
+  vm.runInContext(source, context);
+  const smallTimeout = vm.runInContext(`computeUploadAttemptTimeoutMs(1024 * 1024, 120_000)`, context);
+  const midTimeout = vm.runInContext(`computeUploadAttemptTimeoutMs(37 * 1024 * 1024, 300_000)`, context);
+  const bigTimeout = vm.runInContext(`computeUploadAttemptTimeoutMs(100 * 1024 * 1024, 300_000)`, context);
+  expect(smallTimeout).toBe(20_000);
+  expect(midTimeout).toBeGreaterThan(90_000);
+  expect(midTimeout).toBeLessThanOrEqual(180_000);
+  expect(bigTimeout).toBe(180_000);
+
+  const uploaded = (await vm.runInContext(
+    `uploadFastAttachment(5, { name: "ep19.mp4", mimeType: "video/mp4", bytes: ${totalBytes}, blobId: "${blobId}" }, 120_000, null, () => { globalThis.__p = (globalThis.__p || 0) + 1; })`,
+    context,
+  )) as { uploadPath: string; name: string; mimeType: string };
+  const progressCount = Number(vm.runInContext(`globalThis.__p || 0`, context));
+  expect(uploaded).toEqual({
+    uploadPath: "/contrib_service/ttl_1d/large-video-123",
+    name: "ep19.mp4",
+    mimeType: "video/mp4",
+  });
+  expect(progressCount).toBe(5); // 1 before start + 4 succeeded chunks (chunk 2 resumed at 1.5 MiB)
+  expect(commands[0]).toMatchObject({
+    url: `http://127.0.0.1:17329/v1/upload-blob/${blobId}`,
+    auth: "Bearer secret-token-value-1234567890",
+  });
+  expect(commands.map((c) => `${c.cmd}@${c.offset ?? "-"}:${c.size ?? "-"}`)).toEqual([
+    "undefined@-:-",
+    "start@-:-",
+    `upload@0:${chunk1M}`,
+    `upload@${chunk1M}:${chunk1M}`,
+    "query@-:-",
+    `upload@${chunk1M + 512 * 1024}:${chunk1M}`,
+    `upload@${2 * chunk1M + 512 * 1024}:${chunk1M}`,
+    `upload, finalize@${3 * chunk1M + 512 * 1024}:${chunk1M}`,
+  ]);
+});

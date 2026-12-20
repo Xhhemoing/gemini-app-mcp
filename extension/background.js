@@ -2286,22 +2286,397 @@ function sleepWithAbort(ms, signal) {
   });
 }
 
-async function uploadFastAttachment(authSlot, file, timeoutMs = 45_000, parentSignal = null) {
-  if (!file || typeof file.base64 !== "string" || !file.name) {
+const INLINE_BASE64_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const MAX_SINGLE_UPLOAD_ATTEMPT_TIMEOUT_MS = 180_000;
+const RESUMABLE_DEFAULT_GRANULARITY_BYTES = 256 * 1024;
+const RESUMABLE_TARGET_CHUNK_BYTES = 1 * 1024 * 1024;
+
+async function fetchWithTimeoutAndAbort(url, init, timeoutMs, parentSignal, timeoutMessage) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const onParentAbort = () =>
+    controller?.abort(parentSignal?.reason || new Error("UPLOAD_ABORTED: Parent job cancelled."));
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort();
+    } else if (typeof parentSignal.addEventListener === "function") {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = controller
+    ? setTimeout(() => controller.abort(new Error(timeoutMessage)), timeoutMs)
+    : null;
+  try {
+    return await fetch(url, {
+      ...init,
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+  } catch (err) {
+    if (parentSignal?.aborted) {
+      throw err;
+    }
+    const reason = controller?.signal?.reason;
+    const reasonMsg =
+      reason instanceof Error ? reason.message : typeof reason === "string" && reason ? reason : "";
+    if (reasonMsg) {
+      throw new Error(reasonMsg);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (parentSignal && typeof parentSignal.removeEventListener === "function") {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+function getHeaderCaseInsensitive(headers, name) {
+  if (!headers) return null;
+  if (typeof headers.get === "function") {
+    return headers.get(name) ?? headers.get(name.toLowerCase()) ?? null;
+  }
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === lower) return v == null ? null : String(v);
+  }
+  return null;
+}
+
+async function uploadFastAttachmentResumable(
+  authSlot,
+  file,
+  blob,
+  mimeType,
+  uploadDeadline,
+  parentSignal = null,
+  onProgress = null,
+) {
+  const totalBytes = blob.size;
+  const authHeaders = authSlot > 0 ? { "X-Goog-AuthUser": String(authSlot) } : {};
+  const keepAliveTimer =
+    typeof onProgress === "function" && typeof setInterval === "function"
+      ? setInterval(() => {
+          try {
+            onProgress();
+          } catch {
+            // ignore progress callback error
+          }
+        }, 15_000)
+      : null;
+  try {
+    try {
+      onProgress?.();
+    } catch {
+      // ignore
+    }
+    const startTimeoutMs = Math.min(20_000, Math.max(2_000, uploadDeadline - Date.now()));
+    const startRes = await fetchWithTimeoutAndAbort(
+      "https://content-push.googleapis.com/upload/",
+      {
+        method: "POST",
+        credentials: "include",
+        redirect: "manual",
+        headers: {
+          "Push-ID": "feeds/mcudyrk2a4khkz",
+          "X-Goog-Upload-Protocol": "resumable",
+          "X-Goog-Upload-Command": "start",
+          "X-Goog-Upload-Header-Content-Length": String(totalBytes),
+          "X-Goog-Upload-Header-Content-Type": mimeType,
+          "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
+          ...authHeaders,
+        },
+        body: `File name: ${file.name}`,
+      },
+      startTimeoutMs,
+      parentSignal,
+      `UPLOAD_TIMEOUT: Resumable start for "${file.name}" exceeded ${startTimeoutMs}ms.`,
+    );
+    if (
+      startRes.type === "opaqueredirect" ||
+      (startRes.status >= 300 && startRes.status < 400) ||
+      startRes.status === 401 ||
+      startRes.status === 403
+    ) {
+      throw new Error("NEEDS_LOGIN: Google session rejected resumable upload start.");
+    }
+    if (!startRes.ok) {
+      throw new Error(`FAST_UPLOAD_FALLBACK: Resumable start returned HTTP ${startRes.status}.`);
+    }
+    const uploadUrl = (getHeaderCaseInsensitive(startRes.headers, "x-goog-upload-url") || "").trim();
+    if (!uploadUrl) {
+      let headerNames = "";
+      try {
+        headerNames =
+          typeof startRes.headers?.keys === "function"
+            ? [...startRes.headers.keys()].join(",")
+            : Object.keys(startRes.headers || {}).join(",");
+      } catch {
+        headerNames = "unavailable";
+      }
+      throw new Error(
+        `FAST_UPLOAD_FALLBACK: Resumable start missing x-goog-upload-url (HTTP ${startRes.status}, headers=${headerNames}).`,
+      );
+    }
+    const rawGranularity = Number.parseInt(
+      getHeaderCaseInsensitive(startRes.headers, "x-goog-upload-chunk-granularity") || "",
+      10,
+    );
+    const granularity =
+      Number.isFinite(rawGranularity) && rawGranularity > 0
+        ? rawGranularity
+        : RESUMABLE_DEFAULT_GRANULARITY_BYTES;
+    const chunkSize = Math.max(
+      granularity,
+      Math.floor(RESUMABLE_TARGET_CHUNK_BYTES / granularity) * granularity,
+    );
+
+    let offset = 0;
+    let chunkRetries = 0;
+    while (true) {
+      if (parentSignal?.aborted) {
+        throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
+      }
+      const remaining = uploadDeadline - Date.now();
+      if (remaining <= 1_000) {
+        throw new Error(
+          `UPLOAD_TIMEOUT: Attachment "${file.name}" exhausted resumable upload budget at offset ${offset}/${totalBytes}.`,
+        );
+      }
+      const end = Math.min(totalBytes, offset + chunkSize);
+      const isFinal = end >= totalBytes;
+      const chunkBlob =
+        offset >= totalBytes ? new Blob([], { type: mimeType }) : blob.slice(offset, end);
+      const command = isFinal ? "upload, finalize" : "upload";
+      const chunkTimeoutMs = Math.min(60_000, Math.max(2_000, remaining));
+      try {
+        const chunkRes = await fetchWithTimeoutAndAbort(
+          uploadUrl,
+          {
+            method: "POST",
+            credentials: "include",
+            redirect: "manual",
+            headers: {
+              "X-Goog-Upload-Command": command,
+              "X-Goog-Upload-Offset": String(offset),
+              ...authHeaders,
+            },
+            body: chunkBlob,
+          },
+          chunkTimeoutMs,
+          parentSignal,
+          `UPLOAD_TIMEOUT: Chunk ${offset}-${end}/${totalBytes} for "${file.name}" exceeded ${chunkTimeoutMs}ms.`,
+        );
+        if (
+          chunkRes.type === "opaqueredirect" ||
+          (chunkRes.status >= 300 && chunkRes.status < 400) ||
+          chunkRes.status === 401 ||
+          chunkRes.status === 403
+        ) {
+          throw new Error("NEEDS_LOGIN: Google session rejected resumable upload chunk.");
+        }
+        if (chunkRes.status >= 500) {
+          throw Object.assign(
+            new Error(`FAST_UPLOAD_FALLBACK: Resumable chunk returned HTTP ${chunkRes.status} at offset ${offset}.`),
+            { retryableUpload: true },
+          );
+        }
+        if (!chunkRes.ok) {
+          throw new Error(`FAST_UPLOAD_FALLBACK: Resumable chunk returned HTTP ${chunkRes.status} at offset ${offset}.`);
+        }
+        const uploadStatus = (getHeaderCaseInsensitive(chunkRes.headers, "x-goog-upload-status") || "").toLowerCase();
+        if (isFinal || uploadStatus === "final") {
+          const uploadPath = (await chunkRes.text()).trim();
+          if (!uploadPath.startsWith("/contrib_service/")) {
+            throw new Error(`FAST_UPLOAD_FALLBACK: Unexpected resumable finalize response (${uploadPath.slice(0, 80)}).`);
+          }
+          try {
+            onProgress?.();
+          } catch {
+            // ignore
+          }
+          return {
+            uploadPath,
+            name: file.name,
+            mimeType,
+          };
+        }
+        offset = end;
+        chunkRetries = 0;
+        try {
+          onProgress?.();
+        } catch {
+          // ignore
+        }
+      } catch (err) {
+        if (parentSignal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const isRetryable =
+          Boolean(err && typeof err === "object" && err.retryableUpload) ||
+          msg.startsWith("UPLOAD_TIMEOUT:") ||
+          (!msg.startsWith("NEEDS_LOGIN:") &&
+            !msg.startsWith("FAST_UPLOAD_FALLBACK:") &&
+            /failed to fetch|network|econnreset|socket|load failed|err_connection|timeout|aborted/i.test(msg));
+        if (chunkRetries < 3 && isRetryable && uploadDeadline - Date.now() > 3_000) {
+          chunkRetries++;
+          await sleepWithAbort(600, parentSignal);
+          if (parentSignal?.aborted) {
+            throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
+          }
+          try {
+            const queryRes = await fetchWithTimeoutAndAbort(
+              uploadUrl,
+              {
+                method: "POST",
+                credentials: "include",
+                redirect: "manual",
+                headers: {
+                  "X-Goog-Upload-Command": "query",
+                  ...authHeaders,
+                },
+              },
+              Math.min(8_000, Math.max(1_500, uploadDeadline - Date.now())),
+              parentSignal,
+              `UPLOAD_TIMEOUT: Resumable query for "${file.name}" timed out.`,
+            );
+            if (queryRes.ok) {
+              const queryStatus = (getHeaderCaseInsensitive(queryRes.headers, "x-goog-upload-status") || "").toLowerCase();
+              if (queryStatus === "final") {
+                const finalPath = (await queryRes.text()).trim();
+                if (finalPath.startsWith("/contrib_service/")) {
+                  try {
+                    onProgress?.();
+                  } catch {
+                    // ignore
+                  }
+                  return {
+                    uploadPath: finalPath,
+                    name: file.name,
+                    mimeType,
+                  };
+                }
+              }
+              const received = Number.parseInt(
+                getHeaderCaseInsensitive(queryRes.headers, "x-goog-upload-size-received") || "",
+                10,
+              );
+              if (Number.isFinite(received) && received >= 0 && received <= totalBytes) {
+                if (received > offset) {
+                  chunkRetries = 0;
+                }
+                offset = received;
+              }
+            }
+          } catch {
+            // fall back to retrying current offset
+          }
+          continue;
+        }
+        if (
+          msg.startsWith("NEEDS_LOGIN:") ||
+          msg.startsWith("FAST_UPLOAD_FALLBACK:") ||
+          msg.startsWith("UPLOAD_TIMEOUT:")
+        ) {
+          throw new Error(msg);
+        }
+        throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
+      }
+    }
+    throw new Error(`FAST_UPLOAD_FALLBACK: Attachment "${file.name}" ended resumable loop without finalize.`);
+  } finally {
+    if (keepAliveTimer && typeof clearInterval === "function") clearInterval(keepAliveTimer);
+  }
+}
+
+async function resolveAttachmentBlob(file, mimeType, parentSignal = null) {
+  if (file && typeof file.blobId === "string" && file.blobId.length > 0) {
+    if (!/^[a-f0-9]{48}$/.test(file.blobId)) {
+      throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment blobId.");
+    }
+    const settings = await getSettings();
+    if (!settings?.token || !settings?.port) {
+      throw new Error("FAST_UPLOAD_FALLBACK: Bridge settings unavailable for binary upload fetch.");
+    }
+    const blobUrl = `http://127.0.0.1:${settings.port}/v1/upload-blob/${encodeURIComponent(file.blobId)}`;
+    const res = await fetch(blobUrl, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${settings.token}` },
+      ...(parentSignal ? { signal: parentSignal } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(`FAST_UPLOAD_FALLBACK: Local upload blob fetch returned HTTP ${res.status}.`);
+    }
+    const ab = await res.arrayBuffer();
+    return new Blob([ab], { type: mimeType });
+  }
+  if (!file || typeof file.base64 !== "string" || file.base64.length === 0) {
     throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment payload.");
   }
-  const bytes = base64ToUint8Array(file.base64);
+  return new Blob([base64ToUint8Array(file.base64)], { type: mimeType });
+}
+
+function computeUploadAttemptTimeoutMs(sizeBytes, remainingMs) {
+  const capMs =
+    sizeBytes > INLINE_BASE64_THRESHOLD_BYTES
+      ? Math.min(
+          MAX_SINGLE_UPLOAD_ATTEMPT_TIMEOUT_MS,
+          Math.max(45_000, Math.ceil(sizeBytes / (400 * 1024)) * 1_000),
+        )
+      : 20_000;
+  return Math.min(capMs, Math.max(1_000, remainingMs));
+}
+
+async function uploadFastAttachment(
+  authSlot,
+  file,
+  timeoutMs = 45_000,
+  parentSignal = null,
+  onProgress = null,
+) {
+  if (!file || !file.name) {
+    throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment payload.");
+  }
+  if (
+    typeof file.uploadPath === "string" &&
+    /^\/contrib_service\/[A-Za-z0-9_./-]{6,200}$/.test(file.uploadPath)
+  ) {
+    return {
+      uploadPath: file.uploadPath,
+      name: file.name,
+      mimeType: file.mimeType || "application/octet-stream",
+    };
+  }
+  const hasBlobId = typeof file.blobId === "string" && file.blobId.length > 0;
+  const hasBase64 = typeof file.base64 === "string" && file.base64.length > 0;
+  if (!hasBlobId && !hasBase64) {
+    throw new Error("FAST_UPLOAD_FALLBACK: Invalid attachment payload.");
+  }
   const mimeType = file.mimeType || "application/octet-stream";
-  const uploadDeadline = Date.now() + Math.max(2_000, Number(timeoutMs) || 45_000);
+  const hintBytes = Math.max(0, Number(file.bytes) || 0);
+  const minBudgetMs =
+    hintBytes > INLINE_BASE64_THRESHOLD_BYTES
+      ? Math.min(600_000, Math.max(180_000, Math.ceil(hintBytes / (50 * 1024)) * 1_000))
+      : 2_000;
+  const uploadDeadline = Date.now() + Math.max(minBudgetMs, Number(timeoutMs) || 45_000);
 
   return withFastUploadSlot(parentSignal, async () => {
+    const blob = await resolveAttachmentBlob(file, mimeType, parentSignal);
+    const sizeBytes = blob.size || hintBytes;
+    if (sizeBytes > INLINE_BASE64_THRESHOLD_BYTES) {
+      return uploadFastAttachmentResumable(
+        authSlot,
+        file,
+        blob,
+        mimeType,
+        uploadDeadline,
+        parentSignal,
+        onProgress,
+      );
+    }
     for (let attempt = 0; attempt < 2; attempt++) {
       if (parentSignal?.aborted) {
         throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
       }
       const remaining = Math.max(1_000, uploadDeadline - Date.now());
-      const attemptTimeoutMs = Math.min(20_000, remaining);
-      const blob = new Blob([bytes], { type: mimeType });
+      const attemptTimeoutMs = computeUploadAttemptTimeoutMs(sizeBytes, remaining);
       const form = new FormData();
       form.append("file", blob, file.name);
 
@@ -2324,6 +2699,16 @@ async function uploadFastAttachment(authSlot, file, timeoutMs = 45_000, parentSi
             attemptTimeoutMs,
           )
         : null;
+      const keepAliveTimer =
+        typeof onProgress === "function" && typeof setInterval === "function"
+          ? setInterval(() => {
+              try {
+                onProgress();
+              } catch {
+                // ignore progress callback error
+              }
+            }, 15_000)
+          : null;
       try {
         const res = await fetch("https://content-push.googleapis.com/upload/", {
           method: "POST",
@@ -2389,6 +2774,7 @@ async function uploadFastAttachment(authSlot, file, timeoutMs = 45_000, parentSi
         throw new Error(`FAST_UPLOAD_FALLBACK: ${msg}`);
       } finally {
         if (timer) clearTimeout(timer);
+        if (keepAliveTimer && typeof clearInterval === "function") clearInterval(keepAliveTimer);
         if (parentSignal && typeof parentSignal.removeEventListener === "function") {
           parentSignal.removeEventListener("abort", onParentAbort);
         }
@@ -4045,6 +4431,7 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
               rawFiles[idx],
               Math.max(5_000, deadline - Date.now()),
               uploadController?.signal ?? null,
+              () => emitProgress?.({ stage: "uploading", elapsedMs: Date.now() - startedAt }),
             );
             results[idx] = uploaded;
             emitProgress?.({ stage: "uploading", elapsedMs: Date.now() - startedAt });

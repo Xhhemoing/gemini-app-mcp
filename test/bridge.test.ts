@@ -370,4 +370,86 @@ describe("ExtensionBridgeServer security & lifecycle", () => {
     cleanups.push(() => bridge.stop());
     expect(bridge.port).toBeGreaterThan(0);
   });
+
+  it("serves staged binary upload blobs over authenticated loopback HTTP with strict CORS and release cleanup", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-blob-test-"));
+    cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }));
+
+    const filePath = path.join(tempDir, "sample.mp4");
+    const payload = crypto.randomBytes(64 * 1024);
+    await fs.writeFile(filePath, payload);
+
+    const token = crypto.randomBytes(32).toString("hex");
+    const extId = "cccccccccccccccccccccccccccccccc";
+    const extOrigin = `chrome-extension://${extId}`;
+    const bridge = new ExtensionBridgeServer(
+      {
+        port: 0,
+        token,
+        extensionId: extId,
+        bridgeConfigPath: path.join(tempDir, "bridge.json"),
+      },
+      createLogger(false),
+    );
+    await bridge.start();
+    cleanups.push(() => bridge.stop());
+
+    const blobId = bridge.stageUploadFile({
+      filePath,
+      bytes: payload.byteLength,
+      mimeType: "video/mp4",
+      name: "sample.mp4",
+    });
+    expect(blobId).toMatch(/^[a-f0-9]{48}$/);
+
+    const baseUrl = `http://127.0.0.1:${bridge.port}/v1/upload-blob/${blobId}`;
+    const httpReq = (opts: { method: string; headers?: Record<string, string> }) =>
+      new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }>((resolve, reject) => {
+        const req = http.request(baseUrl, opts, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
+        });
+        req.on("error", reject);
+        req.end();
+      });
+
+    // OPTIONS preflight allowed for extension origin
+    const preflight = await httpReq({ method: "OPTIONS", headers: { Origin: extOrigin } });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers["access-control-allow-origin"]).toBe(extOrigin);
+    expect(preflight.headers["access-control-allow-headers"]).toBe("Authorization");
+
+    // Wrong Origin rejected with 403
+    const badOrigin = await httpReq({
+      method: "GET",
+      headers: { Origin: "https://evil.example.com", Authorization: `Bearer ${token}` },
+    });
+    expect(badOrigin.status).toBe(403);
+
+    // Wrong Token rejected with 401
+    const badToken = await httpReq({
+      method: "GET",
+      headers: { Origin: extOrigin, Authorization: "Bearer wrong" },
+    });
+    expect(badToken.status).toBe(401);
+
+    // Valid GET streams exact bytes and keeps entry until released
+    const ok1 = await httpReq({
+      method: "GET",
+      headers: { Origin: extOrigin, Authorization: `Bearer ${token}` },
+    });
+    expect(ok1.status).toBe(200);
+    expect(ok1.headers["content-type"]).toBe("application/octet-stream");
+    expect(ok1.headers["cache-control"]).toBe("no-store");
+    expect(ok1.body.equals(payload)).toBe(true);
+
+    // Release clears staged entry -> 404
+    bridge.releaseUploadBlobs([blobId]);
+    const afterRelease = await httpReq({
+      method: "GET",
+      headers: { Origin: extOrigin, Authorization: `Bearer ${token}` },
+    });
+    expect(afterRelease.status).toBe(404);
+  });
 });

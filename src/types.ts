@@ -184,6 +184,7 @@ export interface PreparedUploadFile {
   path: string;
   mimeType: string;
   bytes: number;
+  /** Empty string when bytes > INLINE_BASE64_THRESHOLD_BYTES; streamed via bridge HTTP blob endpoint. */
   base64: string;
 }
 

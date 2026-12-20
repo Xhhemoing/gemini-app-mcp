@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import fsp from "node:fs/promises";
+import { MAX_INLINE_BASE64_TOTAL_BYTES } from "../core/artifacts.js";
 import { DIRECT_UPLOAD_THRESHOLD_BYTES, directUploadAttachment } from "../core/direct-upload.js";
 import { AsyncMutex } from "../core/primitives.js";
 import { resolveModelQueryCandidates } from "../dom/models.js";
@@ -37,6 +39,7 @@ export class ExtensionDriver implements GeminiDriver {
   private readonly domMutex = new AsyncMutex();
   private readonly slotMutexes = new Map<string, { mutex: AsyncMutex; active: number }>();
   private readonly tabSlotStore = new AsyncLocalStorage<string>();
+  private readonly preRpcUploadControllers = new Map<string, AbortController>();
   private readonly bridge: ExtensionBridgeServer;
 
   constructor(
@@ -434,10 +437,17 @@ export class ExtensionDriver implements GeminiDriver {
 
   async uploadFiles(files: PreparedUploadFile[]): Promise<{ gateSnapshot?: SessionSnapshot }> {
     if (files.length === 0) return {};
+    let totalInlineBytes = 0;
     for (const f of files) {
       if (!f.base64) {
         throw new Error(
           `Large file "${f.name}" (${f.bytes} bytes) requires fast_rpc binary transfer and cannot use DOM upload_files fallback.`,
+        );
+      }
+      totalInlineBytes += f.bytes;
+      if (totalInlineBytes > MAX_INLINE_BASE64_TOTAL_BYTES) {
+        throw new Error(
+          `Combined inline files (${totalInlineBytes} bytes) exceed ${MAX_INLINE_BASE64_TOTAL_BYTES} byte DOM fallback limit.`,
         );
       }
     }
@@ -641,85 +651,127 @@ export class ExtensionDriver implements GeminiDriver {
     const timeoutMs =
       opts.timeoutMs ?? (feature === "deep_research" ? 600_000 : isCarbon ? 420_000 : 180_000);
     const startedAt = Date.now();
+    const preUploadDeadline = startedAt + timeoutMs;
+    const uploadAbort = new AbortController();
+    if (opts.jobId) {
+      this.preRpcUploadControllers.set(opts.jobId, uploadAbort);
+    }
     const stagedBlobIds: string[] = [];
     let serializedFiles: Array<Record<string, unknown>> | undefined;
     let remainingExtensionUploadBytes = 0;
-    if (opts.files && opts.files.length > 0) {
-      const results = new Array<Record<string, unknown>>(opts.files.length);
-      let nextIdx = 0;
-      const workerCount = Math.min(2, opts.files.length);
-      const runFileWorker = async () => {
-        while (nextIdx < opts.files!.length) {
-          const idx = nextIdx++;
-          const f = opts.files![idx];
-          if (f.bytes > DIRECT_UPLOAD_THRESHOLD_BYTES && f.path) {
-            try {
-              const direct = await directUploadAttachment(f, {
-                timeoutMs: Math.min(300_000, Math.max(60_000, timeoutMs)),
-                onProgress: () => opts.onProgress?.({ stage: "uploading", elapsedMs: Date.now() - startedAt }),
-              });
-              const mibPerSec =
-                direct.elapsedMs > 0 ? (f.bytes / (1024 * 1024) / (direct.elapsedMs / 1000)).toFixed(2) : "0.00";
-              this.logger.info("Uploaded attachment directly over TCP", {
-                name: f.name,
+    let inlineRpcBytes = 0;
+    try {
+      if (opts.files && opts.files.length > 0) {
+        const results = new Array<Record<string, unknown>>(opts.files.length);
+        let nextIdx = 0;
+        const workerCount = Math.min(2, opts.files.length);
+        const runFileWorker = async () => {
+          while (nextIdx < opts.files!.length) {
+            if (uploadAbort.signal.aborted) {
+              throw new Error("FAST_CANCELLED: Fast generation cancelled during attachment upload.");
+            }
+            if (Date.now() >= preUploadDeadline) {
+              throw new Error("FAST_TIMEOUT: Fast generation timed out during attachment upload.");
+            }
+            const idx = nextIdx++;
+            const f = opts.files![idx];
+            if (f.bytes > DIRECT_UPLOAD_THRESHOLD_BYTES && f.path) {
+              try {
+                const direct = await directUploadAttachment(f, {
+                  timeoutMs: Math.max(1_000, preUploadDeadline - Date.now()),
+                  signal: uploadAbort.signal,
+                  onProgress: () => opts.onProgress?.({ stage: "uploading", elapsedMs: Date.now() - startedAt }),
+                });
+                const mibPerSec =
+                  direct.elapsedMs > 0 ? (f.bytes / (1024 * 1024) / (direct.elapsedMs / 1000)).toFixed(2) : "0.00";
+                this.logger.info("Uploaded attachment directly over TCP", {
+                  name: f.name,
+                  bytes: f.bytes,
+                  elapsedMs: direct.elapsedMs,
+                  mibPerSec,
+                });
+                results[idx] = {
+                  name: f.name,
+                  mimeType: f.mimeType,
+                  bytes: f.bytes,
+                  uploadPath: direct.uploadPath,
+                };
+                continue;
+              } catch (err) {
+                if (uploadAbort.signal.aborted) {
+                  throw new Error("FAST_CANCELLED: Fast generation cancelled during attachment upload.");
+                }
+                if (Date.now() >= preUploadDeadline) {
+                  throw new Error("FAST_TIMEOUT: Fast generation timed out during attachment upload.");
+                }
+                this.logger.warn("Direct TCP upload failed; falling back to extension upload", {
+                  name: f.name,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+            remainingExtensionUploadBytes += f.bytes;
+            const canStageBlob =
+              !f.base64 ||
+              (inlineRpcBytes + f.bytes > MAX_INLINE_BASE64_TOTAL_BYTES &&
+                Boolean(f.path) &&
+                (await fsp
+                  .lstat(f.path)
+                  .then((st) => st.isFile() && !st.isSymbolicLink(), () => false)));
+            if (canStageBlob) {
+              const blobId = this.bridge.stageUploadFile({
+                filePath: f.path,
                 bytes: f.bytes,
-                elapsedMs: direct.elapsedMs,
-                mibPerSec,
+                mimeType: f.mimeType,
+                name: f.name,
               });
+              stagedBlobIds.push(blobId);
               results[idx] = {
                 name: f.name,
                 mimeType: f.mimeType,
                 bytes: f.bytes,
-                uploadPath: direct.uploadPath,
+                blobId,
               };
-              continue;
-            } catch (err) {
-              this.logger.warn("Direct TCP upload failed; falling back to extension upload", {
+            } else {
+              inlineRpcBytes += f.bytes;
+              results[idx] = {
                 name: f.name,
-                error: err instanceof Error ? err.message : String(err),
-              });
+                mimeType: f.mimeType,
+                bytes: f.bytes,
+                base64: f.base64,
+              };
             }
           }
-          remainingExtensionUploadBytes += f.bytes;
-          if (!f.base64) {
-            const blobId = this.bridge.stageUploadFile({
-              filePath: f.path,
-              bytes: f.bytes,
-              mimeType: f.mimeType,
-              name: f.name,
-            });
-            stagedBlobIds.push(blobId);
-            results[idx] = {
-              name: f.name,
-              mimeType: f.mimeType,
-              bytes: f.bytes,
-              blobId,
-            };
-          } else {
-            results[idx] = {
-              name: f.name,
-              mimeType: f.mimeType,
-              bytes: f.bytes,
-              base64: f.base64,
-            };
-          }
-        }
-      };
-      try {
+        };
         await Promise.all(Array.from({ length: workerCount }, () => runFileWorker()));
-      } catch (err) {
-        if (stagedBlobIds.length > 0) this.bridge.releaseUploadBlobs(stagedBlobIds);
-        throw err;
+        serializedFiles = results;
       }
-      serializedFiles = results;
+      if (uploadAbort.signal.aborted) {
+        throw new Error("FAST_CANCELLED: Fast generation cancelled during attachment upload.");
+      }
+    } catch (err) {
+      if (opts.jobId && this.preRpcUploadControllers.get(opts.jobId) === uploadAbort) {
+        this.preRpcUploadControllers.delete(opts.jobId);
+      }
+      if (stagedBlobIds.length > 0) this.bridge.releaseUploadBlobs(stagedBlobIds);
+      throw err;
+    } finally {
+      if (opts.jobId && this.preRpcUploadControllers.get(opts.jobId) === uploadAbort) {
+        this.preRpcUploadControllers.delete(opts.jobId);
+      }
     }
     const uploadSlackMs =
       remainingExtensionUploadBytes > 4 * 1024 * 1024
         ? Math.min(360_000, Math.ceil(remainingExtensionUploadBytes / (128 * 1024)) * 1_000)
         : 0;
     const effectiveTimeoutMs = Math.min(900_000, timeoutMs + uploadSlackMs);
+    if (Date.now() >= startedAt + effectiveTimeoutMs) {
+      if (stagedBlobIds.length > 0) this.bridge.releaseUploadBlobs(stagedBlobIds);
+      throw new Error("FAST_TIMEOUT: Fast generation timed out before submitting RPC.");
+    }
+    const remainingRpcTimeoutMs = Math.max(5_000, effectiveTimeoutMs - (Date.now() - startedAt));
     // Respect caller's exact timeoutMs (+ bridge slack & large-upload slack) so uploads never starve generation.
-    const hardTimeoutMs = effectiveTimeoutMs + 15_000;
+    const hardTimeoutMs = remainingRpcTimeoutMs + 15_000;
     const idleTimeoutMs =
       feature === "deep_research"
         ? Math.min(240_000, Math.max(120_000, timeoutMs + 10_000))
@@ -748,7 +800,7 @@ export class ExtensionDriver implements GeminiDriver {
           ...(opts.responseId ? { responseId: opts.responseId } : {}),
           ...(opts.choiceId ? { choiceId: opts.choiceId } : {}),
           authUser: opts.authUser ?? this.config.authUser,
-          timeoutMs: effectiveTimeoutMs,
+          timeoutMs: remainingRpcTimeoutMs,
         },
         idleTimeoutMs,
         {
@@ -866,16 +918,24 @@ export class ExtensionDriver implements GeminiDriver {
   }
 
   async cancelFastGenerate(jobId: string): Promise<boolean> {
-    if (!this.bridge.isClientConnected() || !jobId) return false;
+    if (!jobId) return false;
+    let cancelledLocal = false;
+    const uploadController = this.preRpcUploadControllers.get(jobId);
+    if (uploadController) {
+      this.preRpcUploadControllers.delete(jobId);
+      uploadController.abort(new Error("FAST_CANCELLED: Fast generation cancelled by caller."));
+      cancelledLocal = true;
+    }
+    if (!this.bridge.isClientConnected()) return cancelledLocal;
     try {
       const res = await this.bridge.callRpc<{ cancelled?: boolean }>(
         "cancel_fast_generate",
         { jobId },
         5_000,
       );
-      return Boolean(res?.cancelled);
+      return cancelledLocal || Boolean(res?.cancelled);
     } catch {
-      return false;
+      return cancelledLocal;
     }
   }
 
@@ -885,6 +945,10 @@ export class ExtensionDriver implements GeminiDriver {
   }
 
   async shutdown(): Promise<void> {
+    for (const controller of this.preRpcUploadControllers.values()) {
+      controller.abort(new Error("FAST_CANCELLED: Driver shutting down."));
+    }
+    this.preRpcUploadControllers.clear();
     await this.closeManagedTab(true);
     this.slotMutexes.clear();
     this.logger.info("Shutting down extension bridge driver.");

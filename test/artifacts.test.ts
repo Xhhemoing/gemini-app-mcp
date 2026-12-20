@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   INLINE_BASE64_THRESHOLD_BYTES,
+  MAX_INLINE_BASE64_TOTAL_BYTES,
   MAX_SINGLE_UPLOAD_BYTES,
   detectImageFormatFromBytes,
   prepareUploadFiles,
@@ -333,5 +334,36 @@ describe("artifacts & session store safety", () => {
     await overHandle.truncate(MAX_SINGLE_UPLOAD_BYTES + 1);
     await overHandle.close();
     await expect(prepareUploadFiles([oversizedFile])).rejects.toThrow(/exceeds .* byte limit/i);
+  });
+
+  it("streams secret scanning across the entire large text file (including across 256 KiB boundaries) and enforces aggregate inline base64 cap", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-codex-artifacts-test-"));
+    dirs.push(root);
+
+    // 1. Secret hidden well past 64 KiB and straddling a 256 KiB chunk boundary in a >4 MiB text file
+    const secretFile = path.join(root, "huge.log");
+    const secret = ["sk", "-", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"].join("");
+    const totalLen = INLINE_BASE64_THRESHOLD_BYTES + 128 * 1024;
+    const content = Buffer.alloc(totalLen, " ");
+    // Place secret straddling the 512 KiB (2 * 256 KiB) boundary
+    Buffer.from(secret, "utf8").copy(content, 512 * 1024 - 8);
+    await fs.writeFile(secretFile, content);
+    await expect(prepareUploadFiles([secretFile])).rejects.toThrow(/Blocked sensitive file upload/i);
+
+    // 2. Three 4 MiB files: first two stay inline (8 MiB <= 10 MiB), third drops base64 to "" (12 MiB > 10 MiB)
+    const files: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const f = path.join(root, `part-${i}.bin`);
+      const h = await fs.open(f, "w");
+      await h.truncate(INLINE_BASE64_THRESHOLD_BYTES);
+      await h.close();
+      files.push(f);
+    }
+    const prepared = await prepareUploadFiles(files);
+    expect(MAX_INLINE_BASE64_TOTAL_BYTES).toBe(10 * 1024 * 1024);
+    expect(prepared[0].base64.length).toBeGreaterThan(0);
+    expect(prepared[1].base64.length).toBeGreaterThan(0);
+    expect(prepared[2].base64).toBe("");
+    expect(prepared[2].bytes).toBe(INLINE_BASE64_THRESHOLD_BYTES);
   });
 });

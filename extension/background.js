@@ -2431,7 +2431,7 @@ async function uploadFastAttachmentResumable(
 
     let offset = 0;
     let chunkRetries = 0;
-    while (offset < totalBytes || totalBytes === 0) {
+    while (true) {
       if (parentSignal?.aborted) {
         throw parentSignal.reason || new Error("UPLOAD_ABORTED: Parent job cancelled.");
       }
@@ -2443,7 +2443,8 @@ async function uploadFastAttachmentResumable(
       }
       const end = Math.min(totalBytes, offset + chunkSize);
       const isFinal = end >= totalBytes;
-      const chunkBlob = blob.slice(offset, end);
+      const chunkBlob =
+        offset >= totalBytes ? new Blob([], { type: mimeType }) : blob.slice(offset, end);
       const command = isFinal ? "upload, finalize" : "upload";
       const chunkTimeoutMs = Math.min(60_000, Math.max(2_000, remaining));
       try {
@@ -2537,6 +2538,22 @@ async function uploadFastAttachmentResumable(
               `UPLOAD_TIMEOUT: Resumable query for "${file.name}" timed out.`,
             );
             if (queryRes.ok) {
+              const queryStatus = (getHeaderCaseInsensitive(queryRes.headers, "x-goog-upload-status") || "").toLowerCase();
+              if (queryStatus === "final") {
+                const finalPath = (await queryRes.text()).trim();
+                if (finalPath.startsWith("/contrib_service/")) {
+                  try {
+                    onProgress?.();
+                  } catch {
+                    // ignore
+                  }
+                  return {
+                    uploadPath: finalPath,
+                    name: file.name,
+                    mimeType,
+                  };
+                }
+              }
               const received = Number.parseInt(
                 getHeaderCaseInsensitive(queryRes.headers, "x-goog-upload-size-received") || "",
                 10,

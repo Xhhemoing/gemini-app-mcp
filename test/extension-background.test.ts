@@ -2416,3 +2416,108 @@ it("short-circuits uploadFastAttachment with zero network calls when uploadPath 
   });
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+it("retries a 0-byte upload, finalize when Scotty query reports received === totalBytes after final chunk 503", async () => {
+  const source = await readWorkerSource();
+  const noListener = { addListener: () => {} };
+  const blobId = "b".repeat(48);
+  const totalBytes = 4 * 1024 * 1024 + 512 * 1024;
+  const rawBytes = new Uint8Array(totalBytes);
+  const uploadSessionUrl = "https://content-push.googleapis.com/upload/?upload_id=final-retry-xyz";
+  const commands: string[] = [];
+  let failFinalOnce = true;
+
+  const makeHeaders = (map: Record<string, string>) => ({
+    get: (k: string) => map[k.toLowerCase()] ?? null,
+    keys: () => Object.keys(map)[Symbol.iterator](),
+  });
+
+  const fetchMock = vi.fn(async (url: string, init?: { headers?: Record<string, string>; body?: unknown }) => {
+    const cmd = init?.headers?.["X-Goog-Upload-Command"];
+    const offset = init?.headers?.["X-Goog-Upload-Offset"];
+    const size = init?.body instanceof Blob ? init.body.size : undefined;
+    commands.push(`${cmd}@${offset ?? "-"}:${size ?? "-"}`);
+
+    if (url === `http://127.0.0.1:17329/v1/upload-blob/${blobId}`) {
+      return { ok: true, status: 200, arrayBuffer: async () => rawBytes.buffer.slice(0) };
+    }
+    if (url === "https://content-push.googleapis.com/upload/" && cmd === "start") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({
+          "x-goog-upload-url": uploadSessionUrl,
+          "x-goog-upload-chunk-granularity": String(256 * 1024),
+        }),
+        text: async () => "",
+      };
+    }
+    if (url === uploadSessionUrl && cmd === "query") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({ "x-goog-upload-size-received": String(totalBytes) }),
+        text: async () => "",
+      };
+    }
+    if (url === uploadSessionUrl && cmd === "upload, finalize" && failFinalOnce) {
+      failFinalOnce = false;
+      return { ok: false, status: 503, type: "basic", headers: makeHeaders({}), text: async () => "" };
+    }
+    if (url === uploadSessionUrl && cmd === "upload, finalize") {
+      return {
+        ok: true,
+        status: 200,
+        type: "basic",
+        headers: makeHeaders({ "x-goog-upload-status": "final" }),
+        text: async () => "/contrib_service/ttl_1d/final-recovered-999",
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      type: "basic",
+      headers: makeHeaders({ "x-goog-upload-status": "active" }),
+      text: async () => "",
+    };
+  });
+
+  const context = vm.createContext({
+    URL,
+    URLSearchParams,
+    AbortController,
+    Blob,
+    FormData,
+    Uint8Array,
+    crypto: { randomUUID: () => "11111111-2222-3333-4444-555555555555" },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: fetchMock,
+    chrome: {
+      runtime: { onInstalled: noListener, onStartup: noListener, onMessage: noListener },
+      alarms: { create() {}, onAlarm: noListener },
+      storage: {
+        local: { get: async () => ({ token: "secret-token-value-1234567890", port: 17329, enabled: false }), set: async () => {} },
+        session: { get: async () => ({}), set: async () => {} },
+        onChanged: noListener,
+      },
+      action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}, setTitle: async () => {} },
+      tabs: { onUpdated: noListener, onRemoved: noListener, create: vi.fn(), query: async () => [] },
+    },
+  });
+  vm.runInContext(source, context);
+  const res = (await vm.runInContext(
+    `uploadFastAttachment(0, { name: "ep19.mp4", mimeType: "video/mp4", bytes: ${totalBytes}, blobId: "${blobId}" }, 120_000, null, null)`,
+    context,
+  )) as { uploadPath: string };
+  expect(res.uploadPath).toBe("/contrib_service/ttl_1d/final-recovered-999");
+  expect(commands.slice(-3)).toEqual([
+    `upload, finalize@${4 * 1024 * 1024}:${512 * 1024}`,
+    "query@-:-",
+    `upload, finalize@${totalBytes}:0`,
+  ]);
+});

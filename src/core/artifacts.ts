@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { canonicalizePath } from "../config.js";
 import type {
   ExtractedImageRaw,
@@ -12,6 +13,7 @@ import type {
 export const MAX_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB (aligned with Gemini Web via local HTTP binary transfer + resumable upload)
 export const MAX_TOTAL_UPLOAD_BYTES = 200 * 1024 * 1024; // 200 MiB total combined limit
 export const INLINE_BASE64_THRESHOLD_BYTES = 4 * 1024 * 1024; // <= 4 MiB stays inline base64; larger files stream via bridge HTTP blob endpoint
+export const MAX_INLINE_BASE64_TOTAL_BYTES = 10 * 1024 * 1024; // 10 MiB raw (~13.3 MiB base64) stays safely under the 16 MiB WS frame cap
 export const MAX_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MiB
 export const MAX_TOTAL_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB total
 
@@ -157,6 +159,78 @@ function decodeTextForSecretScan(buf: Buffer): string | null {
   }
   if (isLikelyBinaryBuffer(buf)) return null;
   return buf.toString("utf8");
+}
+
+const SECRET_SCAN_CHUNK_BYTES = 256 * 1024; // even size for UTF-16 alignment
+const SECRET_SCAN_OVERLAP_CHARS = 256;
+
+async function scanLargeFileForSecrets(abs: string, rawName: string): Promise<void> {
+  const fh = await fs.open(abs, "r");
+  try {
+    const headBuf = Buffer.alloc(4096);
+    const { bytesRead: headRead } = await fh.read(headBuf, 0, headBuf.byteLength, 0);
+    const head = headBuf.subarray(0, headRead);
+    if (head.byteLength === 0) return;
+
+    let mode: "utf8" | "utf16le" | "utf16be" = "utf8";
+    let pos = 0;
+    if (head.byteLength >= 2 && head[0] === 0xff && head[1] === 0xfe) {
+      mode = "utf16le";
+      pos = 2;
+    } else if (head.byteLength >= 2 && head[0] === 0xfe && head[1] === 0xff) {
+      mode = "utf16be";
+      pos = 2;
+    } else if (isLikelyBinaryBuffer(head)) {
+      return;
+    }
+
+    const chunkBuf = Buffer.alloc(SECRET_SCAN_CHUNK_BYTES);
+    const utf8Decoder = mode === "utf8" ? new StringDecoder("utf8") : null;
+    let carry: Buffer = Buffer.alloc(0);
+    let overlap = "";
+
+    const checkChunkText = (decoded: string) => {
+      if (!decoded) return;
+      const windowText = overlap + decoded;
+      if (PACK_SECRET_CONTENT_RE.test(windowText)) {
+        throw new Error(
+          `Blocked sensitive file upload "${rawName}" (plaintext private key or API secret detected in file content).`,
+        );
+      }
+      overlap =
+        windowText.length > SECRET_SCAN_OVERLAP_CHARS
+          ? windowText.slice(-SECRET_SCAN_OVERLAP_CHARS)
+          : windowText;
+    };
+
+    while (true) {
+      const { bytesRead } = await fh.read(chunkBuf, 0, SECRET_SCAN_CHUNK_BYTES, pos);
+      if (bytesRead === 0) break;
+      pos += bytesRead;
+      const slice = chunkBuf.subarray(0, bytesRead);
+      if (utf8Decoder) {
+        checkChunkText(utf8Decoder.write(slice));
+        continue;
+      }
+      const combined = carry.byteLength > 0 ? Buffer.concat([carry, slice]) : slice;
+      const evenLen = combined.byteLength - (combined.byteLength % 2);
+      if (evenLen > 0) {
+        const evenSlice = combined.subarray(0, evenLen);
+        const decoded =
+          mode === "utf16be"
+            ? Buffer.from(evenSlice).swap16().toString("utf16le")
+            : evenSlice.toString("utf16le");
+        checkChunkText(decoded);
+      }
+      carry = combined.byteLength > evenLen ? Buffer.from(combined.subarray(evenLen)) : Buffer.alloc(0);
+    }
+
+    if (utf8Decoder) {
+      checkChunkText(utf8Decoder.end());
+    }
+  } finally {
+    await fh.close();
+  }
 }
 
 function loadSimpleGitignoreMatcher(
@@ -414,6 +488,7 @@ export async function prepareUploadFiles(
 ): Promise<PreparedUploadFile[]> {
   const prepared: PreparedUploadFile[] = [];
   let totalBytes = 0;
+  let inlineBase64Bytes = 0;
 
   for (const rawPath of filePaths) {
     const abs = path.resolve(rawPath);
@@ -439,6 +514,12 @@ export async function prepareUploadFiles(
           `Combined upload size (${totalBytes} bytes) exceeds ${MAX_TOTAL_UPLOAD_BYTES} byte limit.`,
         );
       }
+      if (inlineBase64Bytes + packed.buffer.byteLength > MAX_INLINE_BASE64_TOTAL_BYTES) {
+        throw new Error(
+          `Combined inline base64 upload size (${inlineBase64Bytes + packed.buffer.byteLength} bytes) exceeds ${MAX_INLINE_BASE64_TOTAL_BYTES} byte limit.`,
+        );
+      }
+      inlineBase64Bytes += packed.buffer.byteLength;
       prepared.push({
         name: packed.name,
         path: abs,
@@ -468,28 +549,22 @@ export async function prepareUploadFiles(
         `Combined upload size (${totalBytes} bytes) exceeds ${MAX_TOTAL_UPLOAD_BYTES} byte limit.`,
       );
     }
-    const isLargeFile = stat.size > INLINE_BASE64_THRESHOLD_BYTES;
-    let scanBuf: Buffer;
+    const shouldInline =
+      stat.size <= INLINE_BASE64_THRESHOLD_BYTES &&
+      inlineBase64Bytes + stat.size <= MAX_INLINE_BASE64_TOTAL_BYTES;
     let base64 = "";
-    if (isLargeFile) {
-      const fh = await fs.open(abs, "r");
-      try {
-        const probeLen = Math.min(64 * 1024, stat.size);
-        scanBuf = Buffer.alloc(probeLen);
-        const { bytesRead } = await fh.read(scanBuf, 0, probeLen, 0);
-        scanBuf = scanBuf.subarray(0, bytesRead);
-      } finally {
-        await fh.close();
+    if (shouldInline) {
+      const scanBuf = await fs.readFile(abs);
+      const decodedForScan = decodeTextForSecretScan(scanBuf);
+      if (decodedForScan !== null && PACK_SECRET_CONTENT_RE.test(decodedForScan)) {
+        throw new Error(
+          `Blocked sensitive file upload "${rawName}" (plaintext private key or API secret detected in file content).`,
+        );
       }
-    } else {
-      scanBuf = await fs.readFile(abs);
       base64 = scanBuf.toString("base64");
-    }
-    const decodedForScan = decodeTextForSecretScan(scanBuf);
-    if (decodedForScan !== null && PACK_SECRET_CONTENT_RE.test(decodedForScan)) {
-      throw new Error(
-        `Blocked sensitive file upload "${rawName}" (plaintext private key or API secret detected in file content).`,
-      );
+      inlineBase64Bytes += stat.size;
+    } else {
+      await scanLargeFileForSecrets(abs, rawName);
     }
     const ext = path.extname(abs).toLowerCase();
     // Gemini Web's BardChatUi / Scotty upload validator rejects raw .md/.markdown filenames

@@ -3,8 +3,13 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { directUploadAttachment } from "../src/core/direct-upload.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as directUploadMod from "../src/core/direct-upload.js";
+import { ExtensionDriver } from "../src/drivers/extension-driver.js";
+import type { ExtensionBridgeServer } from "../src/extension/bridge.js";
+import { createLogger } from "../src/logger.js";
+import type { AppConfig } from "../src/types.js";
+const { directUploadAttachment } = directUploadMod;
 
 const cleanups: Array<() => Promise<unknown>> = [];
 
@@ -181,5 +186,70 @@ describe("directUploadAttachment", () => {
         { endpointUrl: `${badRespSrv.url}/upload/` },
       ),
     ).rejects.toThrow(/DIRECT_UPLOAD_INVALID_RESPONSE/);
+  });
+
+  it("aborts in-flight pre-RPC direct upload on cancelFastGenerate and never submits fast_generate RPC", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gemini-direct-cancel-"));
+    cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }));
+    const filePath = path.join(tempDir, "big.mp4");
+    const size = 2 * 1024 * 1024;
+    await fs.writeFile(filePath, Buffer.alloc(size));
+
+    let receivedSignal: AbortSignal | undefined;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const spy = vi.spyOn(directUploadMod, "directUploadAttachment").mockImplementation(async (_f, opts) => {
+      receivedSignal = opts?.signal;
+      markStarted();
+      return await new Promise((_resolve, reject) => {
+        if (opts?.signal?.aborted) {
+          reject(new Error("aborted"));
+          return;
+        }
+        opts?.signal?.addEventListener(
+          "abort",
+          () => reject(new Error("aborted")),
+          { once: true },
+        );
+      });
+    });
+    cleanups.push(async () => spy.mockRestore());
+
+    const callRpc = vi.fn(async (method: string) => {
+      if (method === "cancel_fast_generate") return { cancelled: false };
+      throw new Error(`Unexpected RPC call: ${method}`);
+    });
+    const fakeBridge = {
+      port: 17321,
+      extensionVersion: "2.11.0",
+      isClientConnected: () => true,
+      callRpc,
+      stageUploadFile: vi.fn(),
+      releaseUploadBlobs: vi.fn(),
+      stop: vi.fn(async () => {}),
+    } as unknown as ExtensionBridgeServer;
+
+    const driver = new ExtensionDriver(
+      { appUrl: "https://gemini.google.com/app", authUser: "0" } as AppConfig,
+      createLogger(false),
+      fakeBridge,
+    );
+
+    const jobPromise = driver.fastGenerate({
+      jobId: "job-cancel-test",
+      prompt: "review video",
+      files: [{ path: filePath, name: "big.mp4", mimeType: "video/mp4", bytes: size, base64: "" }],
+      timeoutMs: 60_000,
+    });
+
+    await started;
+    const cancelled = await driver.cancelFastGenerate("job-cancel-test");
+    expect(cancelled).toBe(true);
+    expect(receivedSignal?.aborted).toBe(true);
+    await expect(jobPromise).rejects.toThrow(/FAST_CANCELLED/);
+    expect(callRpc.mock.calls.some(([m]) => m === "fast_generate")).toBe(false);
+    expect(fakeBridge.stageUploadFile).not.toHaveBeenCalled();
   });
 });

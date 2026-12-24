@@ -145,6 +145,12 @@ const LOGIN_HOST_RE = /^(accounts|workspace)\.google\.com$/i;
 let socket = null;
 let connectingPromise = null;
 const socketFastControllers = new WeakMap();
+const inFlightFastRpcs = new Map(); // rpcId -> { jobId, controller, params }
+const bufferedFastResults = new Map(); // rpcId -> { payload, storedAt, orphanPayload }
+const DISCONNECT_GRACE_MS = 45_000;
+const BUFFERED_RESULT_TTL_MS = 60_000;
+const MAX_BUFFERED_RESULTS = 128;
+let disconnectGraceTimer = null;
 let socketAuthenticated = false;
 let socketCreatedAtMs = 0;
 let lastSocketInboundMs = 0;
@@ -2040,7 +2046,8 @@ async function fetchAppBootstrapTokens(authSlot, forceRefresh = false) {
   const key = String(authSlot);
   const now = Date.now();
   const cached = appTokenCache.get(key);
-  if (!forceRefresh && cached && now - cached.at < APP_TOKEN_TTL_MS && cached.xsrf) {
+  // Thundering-herd guard: reuse a freshly rotated token for 3s even under forceRefresh=true
+  if (cached && cached.xsrf && (now - cached.at) < (forceRefresh ? 3_000 : APP_TOKEN_TTL_MS)) {
     return cached;
   }
 
@@ -4110,7 +4117,8 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
       allowEmptyWithPlanOrArtifact = false,
       turnIdleTimeoutCapMs = 120_000,
     }) => {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      let retried429 = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
         if (jobController?.signal.aborted) {
           throw new Error("FAST_CANCELLED: Fast generation cancelled by caller.");
         }
@@ -4292,7 +4300,33 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
             } catch {
               // ignore
             }
+            if (!retried429 && attempt < 2 && !streamState?.cid && (streamState?.totalBytes ?? 0) === 0 && deadline - Date.now() > 20_000) {
+              retried429 = true;
+              await abortableSleep(1_500 + Math.floor(Math.random() * 1_000));
+              if (jobController?.signal.aborted) {
+                throw new Error("FAST_CANCELLED: Fast generation cancelled during 429 backoff.");
+              }
+              continue;
+            }
             throw new Error("QUOTA_LIMITED: StreamGenerate returned HTTP 429 (rate limited).");
+          }
+          if (
+            (res.status === 502 || res.status === 503 || res.status === 504) &&
+            attempt < 2 &&
+            !streamState?.cid &&
+            (streamState?.totalBytes ?? 0) === 0 &&
+            deadline - Date.now() > 8_000
+          ) {
+            try {
+              await res.body?.cancel?.();
+            } catch {
+              // ignore
+            }
+            await abortableSleep(400 * (attempt + 1) + Math.floor(Math.random() * 250));
+            if (jobController?.signal.aborted) {
+              throw new Error("FAST_CANCELLED: Fast generation cancelled during 5xx backoff.");
+            }
+            continue;
           }
           parsed = await readAndParseStreamWithIdleTimeout(res, controller, idleTimeoutMs, emitProgress, streamState, String(authSlot));
         } catch (err) {
@@ -4330,14 +4364,17 @@ async function fastGenerate(params = {}, emitProgress = null, rpcController = nu
           }
           const errMsg = err instanceof Error ? err.message : String(err);
           const isTransientNetworkError =
-            attempt === 0 &&
+            attempt < 2 &&
             !streamState?.cid &&
             (streamState?.totalBytes ?? 0) === 0 &&
             !errMsg.startsWith("NEEDS_LOGIN:") &&
             !errMsg.startsWith("QUOTA_LIMITED:") &&
             /failed to fetch|network|econnreset|socket|load failed|err_connection/i.test(errMsg);
           if (isTransientNetworkError) {
-            await new Promise((r) => setTimeout(r, 600));
+            await abortableSleep(400 * (attempt + 1) + Math.floor(Math.random() * 250));
+            if (jobController?.signal.aborted) {
+              throw new Error("FAST_CANCELLED: Fast generation cancelled during transient retry backoff.");
+            }
             continue;
           }
           throw err;
@@ -5307,8 +5344,8 @@ async function dispatchRpcMethod(method, params = {}, emitProgress = null, rpcCo
 
 function scheduleReconnect() {
   if (reconnectTimer) return;
-  const baseDelay = Math.min(30_000, 1_000 * Math.pow(2, Math.min(reconnectAttempt, 5)));
-  const jitter = Math.floor(Math.random() * 500);
+  const baseDelay = Math.min(15_000, 150 * Math.pow(2, Math.min(reconnectAttempt, 6)));
+  const jitter = Math.floor(Math.random() * 150);
   reconnectAttempt++;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -5322,8 +5359,59 @@ function abortSocketFastJobs(ws) {
   }
 }
 
-function closeSocket() {
+function pruneBufferedFastResults(now = Date.now()) {
+  for (const [id, entry] of bufferedFastResults.entries()) {
+    if (now - entry.storedAt > BUFFERED_RESULT_TTL_MS) {
+      bufferedFastResults.delete(id);
+      if (entry.orphanPayload) scheduleOrphanConversationDelete(entry.orphanPayload);
+    }
+  }
+  while (bufferedFastResults.size > MAX_BUFFERED_RESULTS) {
+    const oldestKey = bufferedFastResults.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = bufferedFastResults.get(oldestKey);
+    bufferedFastResults.delete(oldestKey);
+    if (oldest?.orphanPayload) scheduleOrphanConversationDelete(oldest.orphanPayload);
+  }
+}
+
+function storeBufferedFastResult(rpcId, payload, orphanPayload = null) {
+  pruneBufferedFastResults();
+  bufferedFastResults.set(rpcId, { payload, storedAt: Date.now(), orphanPayload });
+  pruneBufferedFastResults();
+}
+
+function abortAllResilientFastJobs(reason) {
+  if (disconnectGraceTimer) {
+    clearTimeout(disconnectGraceTimer);
+    disconnectGraceTimer = null;
+  }
+  for (const entry of inFlightFastRpcs.values()) {
+    entry.controller.abort(new Error(reason));
+  }
+  inFlightFastRpcs.clear();
+  for (const [, entry] of bufferedFastResults.entries()) {
+    if (entry.orphanPayload) scheduleOrphanConversationDelete(entry.orphanPayload);
+  }
+  bufferedFastResults.clear();
+}
+
+function scheduleDisconnectGraceAbort() {
+  if (disconnectGraceTimer) return;
+  if (inFlightFastRpcs.size === 0 && bufferedFastResults.size === 0) return;
+  disconnectGraceTimer = setTimeout(() => {
+    disconnectGraceTimer = null;
+    if (socket && socketAuthenticated && socket.readyState === WebSocket.OPEN) return;
+    abortAllResilientFastJobs("BRIDGE_DISCONNECTED: Grace period expired before extension reconnected.");
+  }, DISCONNECT_GRACE_MS);
+}
+
+function closeSocket(opts = {}) {
+  const abortJobs = Boolean(opts && opts.abortJobs);
   socketAuthenticated = false;
+  if (abortJobs) {
+    abortAllResilientFastJobs("BRIDGE_DISCONNECTED: Extension socket closed explicitly.");
+  }
   if (socket) {
     abortSocketFastJobs(socket);
     try {
@@ -5378,7 +5466,7 @@ function connectBridge() {
 async function connectBridgeInner() {
   const settings = await getSettings();
   if (!settings.enabled || !settings.token) {
-    closeSocket();
+    closeSocket({ abortJobs: !settings.enabled });
     lastConnectionError = !settings.enabled ? "Paused by user" : "Pairing token not configured";
     await updateBadge("disconnected");
     return;
@@ -5465,6 +5553,17 @@ async function connectBridgeInner() {
       socketAuthenticated = true;
       reconnectAttempt = 0;
       lastConnectionError = null;
+      if (disconnectGraceTimer) {
+        clearTimeout(disconnectGraceTimer);
+        disconnectGraceTimer = null;
+      }
+      pruneBufferedFastResults();
+      const activeIds = Array.from(inFlightFastRpcs.keys());
+      const bufferedResults = Array.from(bufferedFastResults.values()).map((entry) => entry.payload);
+      const syncSent = safeWsSend(ws, { type: "sync_inflight", activeIds, bufferedResults });
+      if (syncSent && bufferedResults.length > 0) {
+        bufferedFastResults.clear();
+      }
       await updateBadge("connected");
       const dirtyPrefs = await chrome.storage?.local?.get?.(["primarySlot", "primarySlotDirty"]).catch(() => ({}));
       if (dirtyPrefs?.primarySlotDirty) {
@@ -5509,39 +5608,76 @@ async function connectBridgeInner() {
 
     // RPC request from Node MCP server
     if (msg.type === "rpc" && typeof msg.id === "string" && typeof msg.method === "string") {
-      const rpcController = msg.method === "fast_generate" ? new AbortController() : null;
-      if (rpcController) fastControllers.add(rpcController);
+      const isFastGen = msg.method === "fast_generate";
+      const isResilient = isFastGen && msg.params?.resilientOnDisconnect === true;
+      const rpcController = isFastGen ? new AbortController() : null;
+      if (rpcController) {
+        if (isResilient) {
+          inFlightFastRpcs.set(msg.id, {
+            jobId: msg.params?.jobId,
+            controller: rpcController,
+            params: msg.params || {},
+          });
+        } else {
+          fastControllers.add(rpcController);
+        }
+      }
       const emitProgress = (progress) => {
-        safeWsSend(ws, { type: "rpc_progress", id: msg.id, progress });
+        const target = isResilient ? (socket && socketAuthenticated ? socket : null) : ws;
+        if (target) {
+          safeWsSend(target, { type: "rpc_progress", id: msg.id, progress });
+        }
       };
       try {
         const result = await handleRpcMethod(msg.method, msg.params || {}, emitProgress, rpcController);
-        const sent = safeWsSend(ws, { type: "rpc_result", id: msg.id, ok: true, result });
-        if (
-          !sent &&
-          msg.method === "fast_generate" &&
+        const resultPayload = { type: "rpc_result", id: msg.id, ok: true, result };
+        const orphanPayload =
+          isFastGen &&
           result &&
           typeof result === "object" &&
           result.remoteConversationId &&
           (result.temporaryActive || msg.params?.deferTemporaryDelete)
-        ) {
-          scheduleOrphanConversationDelete({
-            conversationIds: [result.remoteConversationId],
-            authUser: result.authUser ?? msg.params?.authUser,
-          });
+            ? {
+                conversationIds: [result.remoteConversationId],
+                authUser: result.authUser ?? msg.params?.authUser,
+              }
+            : null;
+        const target = isResilient ? (socket && socketAuthenticated ? socket : null) : ws;
+        const sent = target ? safeWsSend(target, resultPayload) : false;
+        if (!sent) {
+          if (isResilient) {
+            storeBufferedFastResult(msg.id, { id: msg.id, ok: true, result }, orphanPayload);
+          } else if (orphanPayload) {
+            scheduleOrphanConversationDelete(orphanPayload);
+          }
         }
       } catch (err) {
         const error = err instanceof Error ? err.message : String(err);
-        const sent = safeWsSend(ws, { type: "rpc_result", id: msg.id, ok: false, error });
-        if (!sent && rpcController) {
-          const conversationIds = Array.from(error.matchAll(/\[MCP_ORPHAN_CID:([a-zA-Z0-9_-]+)\]/g), (match) => match[1]);
-          if (conversationIds.length > 0) {
-            const authUser = error.match(/\[MCP_ORPHAN_AUTH_USER:(\d+)\]/)?.[1] ?? msg.params?.authUser;
-            scheduleOrphanConversationDelete({ conversationIds, authUser });
+        const errorPayload = { type: "rpc_result", id: msg.id, ok: false, error };
+        const conversationIds = rpcController
+          ? Array.from(error.matchAll(/\[MCP_ORPHAN_CID:([a-zA-Z0-9_-]+)\]/g), (match) => match[1])
+          : [];
+        const orphanPayload =
+          conversationIds.length > 0
+            ? {
+                conversationIds,
+                authUser: error.match(/\[MCP_ORPHAN_AUTH_USER:(\d+)\]/)?.[1] ?? msg.params?.authUser,
+              }
+            : null;
+        const target = isResilient ? (socket && socketAuthenticated ? socket : null) : ws;
+        const sent = target ? safeWsSend(target, errorPayload) : false;
+        if (!sent) {
+          if (isResilient) {
+            storeBufferedFastResult(msg.id, { id: msg.id, ok: false, error }, orphanPayload);
+          } else if (orphanPayload) {
+            scheduleOrphanConversationDelete(orphanPayload);
           }
         }
       } finally {
-        if (rpcController) fastControllers.delete(rpcController);
+        if (rpcController) {
+          if (isResilient) inFlightFastRpcs.delete(msg.id);
+          else fastControllers.delete(rpcController);
+        }
       }
     }
   });
@@ -5552,6 +5688,7 @@ async function connectBridgeInner() {
     socket = null;
     socketAuthenticated = false;
     lastConnectionError = ev.reason || `Disconnected (code ${ev.code})`;
+    scheduleDisconnectGraceAbort();
     void updateBadge(ev.code === 4001 || ev.code === 4003 ? "auth_failed" : "disconnected");
     scheduleReconnect();
   });

@@ -1745,34 +1745,99 @@ export class JobManager {
           res = await runFastGenerateOnce(resolvedAuthUser);
         } catch (firstSlotErr) {
           const firstMsg = errorMessage(firstSlotErr);
-          const isNeedsLogin = firstMsg.includes("NEEDS_LOGIN:");
-          const isQuotaLimited = firstMsg.includes("QUOTA_LIMITED:");
-          if ((isNeedsLogin || isQuotaLimited) && resolvedAuthUser) {
-            if (isNeedsLogin) {
-              this.slotRouter.recordSlotSignedOut(resolvedAuthUser, firstMsg);
-            } else {
-              this.markAuthSlotQuotaCooldown(resolvedAuthUser);
+          const isSwDisconnect =
+            /BRIDGE_SW_RESTARTED:|Chrome extension disconnected/i.test(firstMsg);
+          if (
+            isSwDisconnect &&
+            job.remoteConversationId &&
+            !watchdogFired &&
+            !job.stopController.signal.aborted &&
+            ctx.deadline - Date.now() >= 15_000 &&
+            typeof this.driver.fastGetConversation === "function"
+          ) {
+            const recoveredCid = job.remoteConversationId;
+            const recAuth = job.authUser ?? resolvedAuthUser;
+            const reconnectDeadline = Math.min(ctx.deadline - 5_000, Date.now() + 15_000);
+            while (!this.driver.isConnected() && Date.now() < reconnectDeadline) {
+              if (watchdogFired || job.stopController.signal.aborted) break;
+              await delay(500);
             }
-            if (
-              !opts.authUser &&
-              !opts.sessionKey &&
-              !opts.conversationId &&
-              !watchdogFired &&
-              !job.stopController.signal.aborted
-            ) {
-              const altDecision = await this.slotRouter.resolveSlotForAsk({
-                model: opts.model,
-                feature,
-                excludeSlots: [resolvedAuthUser],
-              });
-              if (altDecision.authUser && altDecision.authUser !== resolvedAuthUser) {
-                const prevAuthUser = job.authUser;
-                job.authUser = altDecision.authUser;
+            let recoveredRes: Awaited<ReturnType<typeof runFastGenerateOnce>> | null = null;
+            if (this.driver.isConnected() && !watchdogFired && !job.stopController.signal.aborted) {
+              let pollIter = 0;
+              while (Date.now() < ctx.deadline) {
+                if (watchdogFired || job.stopController.signal.aborted) break;
                 try {
-                  res = await runFastGenerateOnce(altDecision.authUser);
-                } catch (retryErr) {
-                  job.authUser = prevAuthUser;
-                  throw retryErr;
+                  const conv = await this.driver.fastGetConversation({
+                    conversationId: recoveredCid,
+                    lastNTurns: 3,
+                    includeThoughts: Boolean(opts.includeThoughts),
+                    authUser: recAuth,
+                  });
+                  const lastTurn = conv.turns?.[conv.turns.length - 1];
+                  const text = (lastTurn?.assistantMarkdown || lastTurn?.assistantPlainText || lastTurn?.canvas?.content || "").trim();
+                  if (!conv.inProgress && text.length > 0) {
+                    recoveredRes = {
+                      text,
+                      ...(lastTurn?.thoughts ? { thoughts: lastTurn.thoughts } : {}),
+                      ...(lastTurn?.sources?.length ? { sources: lastTurn.sources } : {}),
+                      ...(lastTurn?.canvas ? { canvas: lastTurn.canvas } : {}),
+                      requestedModel: opts.model ?? null,
+                      reportedModel: job.session.currentModel ?? opts.model ?? null,
+                      conversationId: temporary ? null : recoveredCid,
+                      remoteConversationId: recoveredCid,
+                      authUser: recAuth,
+                      responseId: lastTurn?.rid ?? null,
+                      choiceId: lastTurn?.rcid ?? null,
+                      temporaryActive: temporary,
+                      url: conv.url || this.driver.config.appUrl,
+                    };
+                    break;
+                  }
+                } catch {
+                  // transient error during cloud recovery; keep retrying until deadline
+                }
+                pollIter += 1;
+                await delay(Math.min(pollIter < 3 ? 2_000 : 4_000, Math.max(250, ctx.deadline - Date.now())));
+              }
+            }
+            if (recoveredRes) {
+              res = recoveredRes;
+            } else {
+              throw firstSlotErr;
+            }
+          } else {
+            const isNeedsLogin = firstMsg.includes("NEEDS_LOGIN:");
+            const isQuotaLimited = firstMsg.includes("QUOTA_LIMITED:");
+            if ((isNeedsLogin || isQuotaLimited) && resolvedAuthUser) {
+              if (isNeedsLogin) {
+                this.slotRouter.recordSlotSignedOut(resolvedAuthUser, firstMsg);
+              } else {
+                this.markAuthSlotQuotaCooldown(resolvedAuthUser);
+              }
+              if (
+                !opts.authUser &&
+                !opts.sessionKey &&
+                !opts.conversationId &&
+                !watchdogFired &&
+                !job.stopController.signal.aborted
+              ) {
+                const altDecision = await this.slotRouter.resolveSlotForAsk({
+                  model: opts.model,
+                  feature,
+                  excludeSlots: [resolvedAuthUser],
+                });
+                if (altDecision.authUser && altDecision.authUser !== resolvedAuthUser) {
+                  const prevAuthUser = job.authUser;
+                  job.authUser = altDecision.authUser;
+                  try {
+                    res = await runFastGenerateOnce(altDecision.authUser);
+                  } catch (retryErr) {
+                    job.authUser = prevAuthUser;
+                    throw retryErr;
+                  }
+                } else {
+                  throw firstSlotErr;
                 }
               } else {
                 throw firstSlotErr;
@@ -1780,8 +1845,6 @@ export class JobManager {
             } else {
               throw firstSlotErr;
             }
-          } else {
-            throw firstSlotErr;
           }
         }
 
@@ -3063,11 +3126,15 @@ export class JobManager {
 
         let preSession = await this.driver.inspectSession({ ensureOpen: false });
         if (preSession.status === "error") {
-          for (let i = 0; i < 4 && preSession.status === "error"; i++) {
-            await delay(500);
+          for (let i = 0; i < 16 && preSession.status === "error"; i++) {
+            const cancelledDuringWait = checkCancelledBeforeSubmit();
+            if (cancelledDuringWait) return cancelledDuringWait;
+            await delay(750);
             preSession = await this.driver.inspectSession({ ensureOpen: false });
           }
           if (preSession.status === "error") {
+            const cancelledBeforeReload = checkCancelledBeforeSubmit();
+            if (cancelledBeforeReload) return cancelledBeforeReload;
             await this.driver
               .ensureReady({
                 navigateIfNeeded: true,
@@ -3076,8 +3143,10 @@ export class JobManager {
                 forceReload: true,
               })
               .catch(() => {});
-            for (let i = 0; i < 6 && preSession.status === "error"; i++) {
-              await delay(500);
+            for (let i = 0; i < 16 && preSession.status === "error"; i++) {
+              const cancelledAfterReload = checkCancelledBeforeSubmit();
+              if (cancelledAfterReload) return cancelledAfterReload;
+              await delay(750);
               preSession = await this.driver.inspectSession({ ensureOpen: false });
             }
           }

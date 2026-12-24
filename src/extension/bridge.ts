@@ -10,8 +10,9 @@ const BRIDGE_PATH = "/gemini-mcp";
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB
 const MAX_UNAUTH_SOCKETS = 4;
 const AUTH_TIMEOUT_MS = 5_000;
-const HEARTBEAT_INTERVAL_MS = 20_000;
+const HEARTBEAT_INTERVAL_MS = 12_000;
 const HEARTBEAT_TIMEOUT_MS = 60_000;
+const RECONNECT_GRACE_MS = 35_000;
 const SHUTDOWN_GRACE_MS = 1_000;
 
 export interface BridgeConfig {
@@ -22,6 +23,7 @@ export interface BridgeConfig {
   bridgeConfigPath: string;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
+  reconnectGraceMs?: number;
   authTimeoutMs?: number;
 }
 
@@ -35,6 +37,9 @@ interface PendingRpc {
   hardDeadlineMs: number;
   onProgress?: (progress: RpcProgressEvent) => void;
   onTimeout?: () => void;
+  resilientOnDisconnect: boolean;
+  waitingReconnect?: boolean;
+  disconnectGraceTimer?: NodeJS.Timeout;
 }
 
 function hmacHex(secret: string, message: string): string {
@@ -466,8 +471,56 @@ export class ExtensionBridgeServer {
         return;
       }
 
+      // Any valid inbound frame on the authenticated socket proves liveness under heavy concurrency.
+      this.lastPongAt = Date.now();
+
       if (msg.type === "pong") {
-        this.lastPongAt = Date.now();
+        return;
+      }
+
+      if (msg.type === "sync_inflight") {
+        const buffered = Array.isArray(msg.bufferedResults) ? msg.bufferedResults : [];
+        for (const rawItem of buffered) {
+          if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+          const item = rawItem as Record<string, unknown>;
+          if (typeof item.id !== "string") continue;
+          const pending = this.pendingRpcs.get(item.id);
+          if (!pending) continue;
+          this.pendingRpcs.delete(item.id);
+          clearTimeout(pending.timer);
+          if (pending.disconnectGraceTimer) {
+            clearTimeout(pending.disconnectGraceTimer);
+            pending.disconnectGraceTimer = undefined;
+          }
+          if (item.ok === true) {
+            pending.resolve(item.result);
+          } else {
+            pending.reject(
+              new Error(typeof item.error === "string" ? item.error : "Extension RPC failed"),
+            );
+          }
+        }
+        const activeIds = Array.isArray(msg.activeIds)
+          ? msg.activeIds.filter((id): id is string => typeof id === "string")
+          : [];
+        const activeSet = new Set(activeIds);
+        for (const [id, pending] of this.pendingRpcs.entries()) {
+          if (!pending.waitingReconnect) continue;
+          if (pending.disconnectGraceTimer) {
+            clearTimeout(pending.disconnectGraceTimer);
+            pending.disconnectGraceTimer = undefined;
+          }
+          if (activeSet.has(id)) {
+            pending.waitingReconnect = false;
+            pending.generation = myGeneration;
+          } else {
+            this.pendingRpcs.delete(id);
+            clearTimeout(pending.timer);
+            pending.reject(
+              new Error(`BRIDGE_SW_RESTARTED: Extension reconnected without active RPC "${id}".`),
+            );
+          }
+        }
         return;
       }
 
@@ -543,6 +596,10 @@ export class ExtensionBridgeServer {
         }
         this.pendingRpcs.delete(msg.id);
         clearTimeout(pending.timer);
+        if (pending.disconnectGraceTimer) {
+          clearTimeout(pending.disconnectGraceTimer);
+          pending.disconnectGraceTimer = undefined;
+        }
         if (msg.ok === true) {
           pending.resolve(msg.result);
         } else {
@@ -612,13 +669,40 @@ export class ExtensionBridgeServer {
     }
   }
 
-  private rejectPendingRpcs(generation: number, reason: string): void {
+  private rejectPendingRpcs(
+    generation: number,
+    reason: string,
+    opts?: { forceAll?: boolean },
+  ): void {
+    const forceAll = opts?.forceAll === true;
+    const graceMs = this.config.reconnectGraceMs ?? RECONNECT_GRACE_MS;
     for (const [id, pending] of this.pendingRpcs.entries()) {
-      if (pending.generation === generation) {
-        clearTimeout(pending.timer);
-        this.pendingRpcs.delete(id);
-        pending.reject(new Error(reason));
+      if (pending.generation !== generation) continue;
+      if (!forceAll && pending.resilientOnDisconnect) {
+        if (pending.waitingReconnect) continue;
+        pending.waitingReconnect = true;
+        const remainingHard = Math.max(1_000, pending.hardDeadlineMs - Date.now());
+        const waitMs = Math.min(graceMs, remainingHard);
+        if (pending.disconnectGraceTimer) {
+          clearTimeout(pending.disconnectGraceTimer);
+        }
+        pending.disconnectGraceTimer = setTimeout(() => {
+          pending.disconnectGraceTimer = undefined;
+          if (!this.pendingRpcs.has(id) || !pending.waitingReconnect) return;
+          this.pendingRpcs.delete(id);
+          clearTimeout(pending.timer);
+          pending.reject(new Error(reason));
+        }, waitMs);
+        pending.disconnectGraceTimer.unref?.();
+        continue;
       }
+      clearTimeout(pending.timer);
+      if (pending.disconnectGraceTimer) {
+        clearTimeout(pending.disconnectGraceTimer);
+        pending.disconnectGraceTimer = undefined;
+      }
+      this.pendingRpcs.delete(id);
+      pending.reject(new Error(reason));
     }
   }
 
@@ -629,6 +713,7 @@ export class ExtensionBridgeServer {
     opts?: {
       onProgress?: (progress: RpcProgressEvent) => void;
       hardTimeoutMs?: number;
+      resilientOnDisconnect?: boolean;
     },
   ): Promise<T> {
     if (!this.activeSocket || this.activeSocket.readyState !== WebSocket.OPEN) {
@@ -648,7 +733,7 @@ export class ExtensionBridgeServer {
     }
 
     const ws = this.activeSocket;
-    if (this.pendingRpcs.size >= 64) {
+    if (this.pendingRpcs.size >= 128) {
       throw new Error(
         `Extension RPC queue saturated (${this.pendingRpcs.size} in-flight requests); retry after active calls settle.`,
       );
@@ -697,6 +782,7 @@ export class ExtensionBridgeServer {
         hardDeadlineMs,
         onProgress: opts?.onProgress,
         onTimeout: sendBestEffortCancel,
+        resilientOnDisconnect: Boolean(opts?.resilientOnDisconnect),
       });
 
       ws.send(serialized, (err) => {
@@ -724,6 +810,10 @@ export class ExtensionBridgeServer {
     this.stopHeartbeat();
     for (const [id, pending] of this.pendingRpcs.entries()) {
       clearTimeout(pending.timer);
+      if (pending.disconnectGraceTimer) {
+        clearTimeout(pending.disconnectGraceTimer);
+        pending.disconnectGraceTimer = undefined;
+      }
       this.pendingRpcs.delete(id);
       pending.reject(new Error("Extension bridge server shutting down."));
     }
